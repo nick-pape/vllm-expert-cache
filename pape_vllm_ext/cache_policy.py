@@ -182,3 +182,55 @@ class Static(Policy):
         return 0
 
 
+
+
+class VecClassLRU:
+    """ClassLRU for ALL layers at once, as CPU tensor ops on [layers, 256] state (the live engine's
+    version; ClassLRU above is the per-layer reference the simulator uses).
+
+    step(used [L,256] bool, t) -> (promote [L,256] bool, evict [L,256] bool), with at most `budget`
+    promotions per layer, never evicting an expert the step used."""
+
+    def __init__(self, layers: int, slots: int, half_life: float = 64.0, budget: int = 2, experts: int = 256):
+        import torch
+        self.torch = torch
+        self.L, self.E, self.slots, self.budget = layers, experts, slots, budget
+        self.decay = 0.5 ** (1.0 / half_life)
+        self.crf = torch.zeros(layers, experts)
+        self.last = torch.zeros(layers, experts)
+        self.res = torch.zeros(layers, experts, dtype=torch.bool)
+
+    def step(self, used, t: int):
+        torch = self.torch
+        self.crf.mul_(self.decay)
+        self.crf += used.float()
+        self.last = torch.where(used, torch.full_like(self.last, float(t)), self.last)
+        cand = used & ~self.res
+        n_cand = cand.sum(1)
+        k = torch.clamp(n_cand, max=self.budget)                       # promotions per layer
+        if int(k.sum()) == 0:
+            return torch.zeros_like(cand), torch.zeros_like(cand)
+        free = self.slots - self.res.sum(1)
+        need = torch.clamp(k - free, min=0)                            # evictions per layer
+        # best candidates: highest crf
+        cscore = torch.where(cand, self.crf, torch.full_like(self.crf, -1.0))
+        corder = torch.argsort(cscore, dim=1, descending=True)
+        rank = torch.empty_like(corder)
+        rank.scatter_(1, corder, torch.arange(self.E).expand(self.L, -1).contiguous())
+        promote = cand & (rank < k.unsqueeze(1))
+        evict = torch.zeros_like(promote)
+        if int(need.sum()):
+            cls = torch.clamp(torch.floor(torch.log2(self.crf.clamp(min=1e-9))) + 1, min=0)
+            vscore = (t - self.last) / torch.pow(2.0, cls)
+            vscore = torch.where(self.res & ~used, vscore, torch.full_like(vscore, -1.0))
+            vorder = torch.argsort(vscore, dim=1, descending=True)
+            vrank = torch.empty_like(vorder)
+            vrank.scatter_(1, vorder, torch.arange(self.E).expand(self.L, -1).contiguous())
+            evict = (vscore >= 0) & (vrank < need.unsqueeze(1))
+            # a layer without enough evictable residents promotes fewer
+            short = need - evict.sum(1)
+            if int(short.clamp(min=0).sum()):
+                k2 = torch.clamp(k - short.clamp(min=0), min=0)
+                promote = cand & (rank < k2.unsqueeze(1))
+        self.res = (self.res & ~evict) | promote
+        return promote, evict

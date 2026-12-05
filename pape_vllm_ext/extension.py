@@ -16,6 +16,7 @@ class PapeExtension(ExpertOffloadExtension, ExpertCacheExtension):
         ec = ExpertCache._instance
         if ec is None:
             return ExpertOffloadExtension.set_expert_profile(self, profile)
+        torch.cuda.empty_cache()                      # cached-but-free blocks count as free here
         free, _ = torch.cuda.mem_get_info(ec.dev)
         need = sum(r["own"] for lc in ec.layers for r in lc.rows.values()) if profile == "full" and ec.rows_where == "host" else 0
         if need and free + ec.bank_bytes(ec.active) < need + 512 * 2**20:

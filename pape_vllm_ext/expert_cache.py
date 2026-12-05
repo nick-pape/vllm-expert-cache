@@ -519,11 +519,24 @@ class ExpertCacheExtension:
         """'start:<policy>:<budget>' | 'stop' | 'status'."""
         ec = self._ec()
         if cmd.startswith("start"):
-            _, pol, budget = (cmd.split(":") + ["lru", "2"])[:3]
-            ec.engine = Engine(ec, pol or "lru", int(budget or 2))
+            _, pol, budget = (cmd.split(":") + ["classlru", "2"])[:3]
+            ec.engine = Engine(ec, pol or "classlru", int(budget or 2))
         elif cmd == "stop":
             ec.engine = None
         return ec.engine.status() if ec.engine else {"engine": None}
+
+    def ec_cache_size(self, n: str) -> dict:
+        """Cache mode at n slots/layer: stop the engine, resize, warm-start from the counters,
+        restart the engine (a clean restart; resizing under a live engine is the next step)."""
+        ec = self._ec()
+        t = time.time()
+        ec.engine = None
+        ec.resize(int(n))
+        cover = ec.place_top(int(n))
+        if int(n):
+            ec.engine = Engine(ec, os.environ.get("PAPE_EXPERT_CACHE_POLICY", "classlru"),
+                               int(os.environ.get("PAPE_EXPERT_CACHE_BUDGET", "2")))
+        return {**self.ec_status(), "warm_cover": round(cover, 3), "s": round(time.time() - t, 2)}
 
     def ec_place(self, layer: str, expert: str, slot: str) -> dict:
         ec = self._ec()
@@ -563,115 +576,114 @@ class Engine:
     """Swaps experts in and out of the bank while vLLM serves (cache mode).
 
     Per engine step (called after Worker.execute_model enqueued the step):
-      1. async copy of every layer's use counters to a pinned ring buffer (no sync);
-      2. for each earlier step whose copy has landed: per-layer usage -> policy.advance(), which
-         decides promotions/evictions (one or two steps late: fine, nothing blocks);
-      3. evictions: the map entry goes back to the host row at once (an H2D on the compute stream,
-         ordered before any later step), and the slot is freed only after an event recorded behind
-         that upload, i.e. once no step can still read it;
-      4. promotions: copied host row -> free slot on a side stream after that event; the map entry
-         is pointed at the slot only on a LATER step, once the copy's own event has completed.
-    The compute stream never waits on a copy."""
+      1. async copy of every layer's use counters into a pinned ring buffer (no sync);
+      2. for each earlier step whose copy has landed: fold bank-slot counts back to experts and run
+         the policy for all layers at once (VecClassLRU: a few CPU tensor ops, ~0.6 ms);
+      3. evictions: the map entry goes back to the host row at once (H2D on the compute stream,
+         ordered before any later step); the slot is reused only after an event recorded behind
+         that upload has completed, i.e. once no step can still read it;
+      4. promotions: copied host row -> free slot on a side stream; the map entry is pointed at
+         the slot on a LATER step, once the copy's own event has completed.
+    The compute stream never waits on a copy, and the host never blocks."""
 
-    def __init__(self, ec: "ExpertCache", policy: str = "lru", budget: int = 2, prefill_tok: int = 64):
-        from pape_vllm_ext import cache_policy as cp
+    RING = 16
+
+    def __init__(self, ec: "ExpertCache", policy: str = "classlru", budget: int = 2, prefill_tok: int = 64,
+                 half_life: float = 64.0):
+        from pape_vllm_ext.cache_policy import VecClassLRU
+        torch.set_num_threads(1) if torch.get_num_threads() > 8 else None
         self.ec, self.budget, self.prefill_tok = ec, budget, prefill_tok
-        mk = {"lru": lambda: cp.LRU(ec.active), "slru": lambda: cp.SLRU(ec.active),
-              "classlru": lambda: cp.ClassLRU(ec.active, 64.0), "classlru-admit": lambda: cp.ClassLRU(ec.active, 64.0, admit=True),
-              "lfu": lambda: cp.LFUDecay(ec.active, 256.0)}[policy]
-        self.policy_name = policy
-        self.pol = [mk() for _ in ec.layers]
-        for l, pol in enumerate(self.pol):                  # start from what is already placed
-            pol.res = {e for e in ec.slot_owner[l][: ec.active] if e is not None}
-            if hasattr(pol, "od"):
-                for e in pol.res:
-                    pol.od[e] = None
-            if hasattr(pol, "prob"):
-                for e in pol.res:
-                    pol.prob[e] = None
+        self.policy_name = "classlru"
+        L, B = len(ec.layers), ec.slots
+        self.L, self.B = L, B
+        self.pol = VecClassLRU(L, ec.active, half_life, budget)
+        self.owner = torch.full((L, B), -1, dtype=torch.int64)          # slot -> expert (-1 free)
+        for l in range(L):
+            for slot, e in enumerate(ec.slot_owner[l]):
+                if e is not None:
+                    self.owner[l, slot] = e
+                    self.pol.res[l, e] = True
         self.side = torch.cuda.Stream()
         self.t = 0
-        self.ring: list = []                                # (event, pinned counters, ntok, owners snapshot)
+        self.cbuf = [torch.empty(L, N_EXPERTS + B, dtype=torch.int32, pin_memory=True) for _ in range(self.RING)]
+        self.mbuf = [torch.empty_like(ec.phys_all, device="cpu", pin_memory=True) for _ in range(self.RING)]
+        self.cfree = list(range(self.RING))
+        self.mfree = [(None, i) for i in range(self.RING)]
+        self.ring: list = []                       # (event, cbuf idx, ntok, owner snapshot)
         self.prev = None
-        self.free: list[list[int]] = [[s for s in range(ec.active) if ec.slot_owner[l][s] is None] for l in range(len(ec.layers))]
-        self.reserved: list[tuple] = []                     # (event, [(l, slot)]) slots freed once event done
-        self.inflight: list[tuple] = []                     # (event, [(l, e, slot)]) copies to publish when done
-        self.stats = {"steps": 0, "decode_hits": 0, "decode_uses": 0, "promoted": 0, "evicted": 0, "late_ms": 0.0}
-        self.phys_host = ec.phys_all.cpu()                  # mirror of the device map
-        self.pinned: list = []                              # pinned upload buffers in flight
+        self.free: list[list[int]] = [[s for s in range(ec.active) if ec.slot_owner[l][s] is None] for l in range(L)]
+        self.reserved: list[tuple] = []            # (event, [(l, slot)]) reusable once event done
+        self.inflight: list[tuple] = []            # (event, [(l, e, slot)]) to publish once done
+        self.phys_host = ec.phys_all.cpu()
+        self.stats = {"steps": 0, "decode_hits": 0, "decode_uses": 0, "promoted": 0, "evicted": 0, "skipped": 0,
+                      "ms": 0.0}
 
     def _upload_map(self) -> torch.cuda.Event:
-        buf = torch.empty_like(self.phys_host, pin_memory=True)
-        buf.copy_(self.phys_host)
-        self.ec.phys_all.copy_(buf, non_blocking=True)
+        ev0, i = self.mfree.pop(0)
+        if ev0 is not None:
+            ev0.synchronize()                      # 16 uploads behind: effectively never waits
+        self.mbuf[i].copy_(self.phys_host)
+        self.ec.phys_all.copy_(self.mbuf[i], non_blocking=True)
         ev = torch.cuda.Event()
         ev.record()
-        self.pinned.append((ev, buf))
-        while self.pinned and self.pinned[0][0].query():
-            self.pinned.pop(0)
+        self.mfree.append((ev, i))
         return ev
 
     def on_step(self, ntok: int) -> None:
-        t0 = time.time()
+        t0 = time.perf_counter()
         ec = self.ec
-        buf = torch.empty_like(ec.load_all, device="cpu", pin_memory=True)
-        buf.copy_(ec.load_all, non_blocking=True)
-        ev = torch.cuda.Event()
-        ev.record()
-        self.ring.append((ev, buf, ntok, [list(o) for o in ec.slot_owner]))
-        # publish finished copies: point the map at their slots
+        if self.cfree:
+            i = self.cfree.pop(0)
+            self.cbuf[i].copy_(ec.load_all, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()
+            self.ring.append((ev, i, ntok, self.owner.clone()))
+        else:
+            self.stats["skipped"] += 1             # ring full: this step goes uncounted
         changed = False
-        while self.inflight and self.inflight[0][0].query():
+        while self.inflight and self.inflight[0][0].query():          # publish finished copies
             _, moves = self.inflight.pop(0)
             for l, e, slot in moves:
-                if ec.slot_owner[l][slot] == e and self.pol[l].res.__contains__(e):
+                if int(self.owner[l, slot]) == e:
                     self.phys_host[l, e, 0] = N_EXPERTS + slot
                     ec.where[(l, e)] = slot
                     changed = True
-        # free slots whose evictions are now invisible to every step
-        while self.reserved and self.reserved[0][0].query():
+        while self.reserved and self.reserved[0][0].query():          # slots no step can read now
             _, slots = self.reserved.pop(0)
             for l, slot in slots:
-                if ec.slot_owner[l][slot] is None:
+                if int(self.owner[l, slot]) < 0:
                     self.free[l].append(slot)
-        # learn from steps whose counters have landed
-        evict_now, promote_now = [], []
+        promote_all, evict_all = [], []
         while self.ring and self.ring[0][0].query():
-            _, b, n, owners = self.ring.pop(0)
-            cur = b.to(torch.int64)
+            _, i, n, owner = self.ring.pop(0)
+            cur = self.cbuf[i].to(torch.int64)
+            self.cfree.append(i)
             if self.prev is not None:
-                d = (cur - self.prev) % (1 << 32)             # int32 counters wrap
-                learn = n <= self.prefill_tok
-                self.t += 1
-                for l in range(len(ec.layers)):
-                    row = d[l]
-                    used: dict[int, int] = {}
-                    for idx in torch.nonzero(row[:N_EXPERTS]).flatten().tolist():
-                        used[idx] = used.get(idx, 0) + int(row[idx])
-                    hit = 0
-                    for idx in torch.nonzero(row[N_EXPERTS:]).flatten().tolist():
-                        e = owners[l][idx]
-                        if e is not None:
-                            used[e] = used.get(e, 0) + int(row[N_EXPERTS + idx])
-                            hit += 1
-                    if learn:
-                        self.stats["decode_hits"] += hit
-                        self.stats["decode_uses"] += len(used)
-                    es = sorted(used)
-                    ins, outs = self.pol[l].advance(es, [used[e] for e in es], self.t, learn, self.budget)
-                    for e in outs:
-                        evict_now.append((l, e))
-                    for e in ins:
-                        promote_now.append((l, e))
+                d = (cur - self.prev) % (1 << 32)
+                logical = d[:, :N_EXPERTS].clone()
+                sl = d[:, N_EXPERTS:]
+                valid = owner >= 0
+                logical.scatter_add_(1, owner.clamp(min=0), torch.where(valid, sl, torch.zeros_like(sl)))
+                used = logical > 0
+                if n <= self.prefill_tok:
+                    self.stats["decode_hits"] += int(((sl > 0) & valid).sum())
+                    self.stats["decode_uses"] += int(used.sum())
+                    self.t += 1
+                    pr, ev_ = self.pol.step(used, self.t)
+                    if pr.any():
+                        promote_all += pr.nonzero().tolist()
+                    if ev_.any():
+                        evict_all += ev_.nonzero().tolist()
             self.prev = cur
-        if evict_now or promote_now:
+        if evict_all or promote_all:
             freed = []
-            for l, e in evict_now:
-                slot = ec.where.pop((l, e), None)
-                if slot is None:                              # promotion never published: find it
-                    slot = next((s for s, o in enumerate(ec.slot_owner[l]) if o == e), None)
+            for l, e in evict_all:
+                hit = (self.owner[l] == e).nonzero()
+                ec.where.pop((l, e), None)
                 self.phys_host[l, e, 0] = e
-                if slot is not None:
+                if len(hit):
+                    slot = int(hit[0])
+                    self.owner[l, slot] = -1
                     ec.slot_owner[l][slot] = None
                     freed.append((l, slot))
                 self.stats["evicted"] += 1
@@ -680,17 +692,18 @@ class Engine:
             if freed:
                 self.reserved.append((evt, freed))
             moves = []
-            for l, e in promote_now:
+            for l, e in promote_all:
                 if not self.free[l]:
-                    self.pol[l].res.discard(e)                # no slot yet: retry when it's used again
+                    self.pol.res[l, e] = False     # no free slot yet: retried when used again
                     continue
                 slot = self.free[l].pop()
+                self.owner[l, slot] = e
                 ec.slot_owner[l][slot] = e
                 moves.append((l, e, slot))
             if moves:
                 self.side.wait_event(evt)
+                sp = self.side.cuda_stream
                 with torch.cuda.stream(self.side):
-                    sp = self.side.cuda_stream
                     for l, e, slot in moves:
                         lc = ec.layers[l]
                         for r in lc.rows.values():
@@ -706,11 +719,11 @@ class Engine:
         if changed:
             self._upload_map()
         self.stats["steps"] += 1
-        self.stats["late_ms"] += (time.time() - t0) * 1000
+        self.stats["ms"] += (time.perf_counter() - t0) * 1000
 
     def status(self) -> dict:
         s = dict(self.stats)
         s["hit_rate"] = round(s["decode_hits"] / max(1, s["decode_uses"]), 4)
-        s["host_ms_per_step"] = round(s.pop("late_ms") / max(1, s["steps"]), 3)
+        s["host_ms_per_step"] = round(s.pop("ms") / max(1, s["steps"]), 3)
         s["policy"], s["budget"] = self.policy_name, self.budget
         return s
