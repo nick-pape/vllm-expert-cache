@@ -81,71 +81,54 @@ def _round(n: int, g: int) -> int:
 
 
 class Bank:
-    """One physical bank per tensor kind, mapped at every layer's [256, 256+B) rows."""
+    """One layer's bank: per tensor kind, B slot rows backed page by page (2 MiB). A page is either
+    our own device memory or the shared dummy page, so every address stays valid and the bank can
+    be resized while vLLM serves: `resize(n)` backs exactly the pages slots [0, n) need."""
 
-    def __init__(self, slots: int, gran: int):
-        self.slots, self.gran = slots, gran
-        self.kinds: dict[str, dict] = {}     # kind -> {row, size, handle, vas: [va]}
-        self.mapped = False
-        self.dummy = None                    # one 2 MiB page backing every bank address while off
+    def __init__(self, slots: int, gran: int, dummy: int):
+        self.slots, self.gran, self.dummy = slots, gran, dummy
+        self.kinds: dict[str, dict] = {}     # kind -> {row, va, pages: [handle | None]}
+        self.active = 0
 
     def add(self, kind: str, row: int, va: int) -> None:
-        k = self.kinds.setdefault(kind, {"row": row, "size": _round(self.slots * row, self.gran), "handle": None,
-                                         "vas": []})
-        assert k["row"] == row, (kind, k["row"], row)
-        k["vas"].append(va)
+        self.kinds[kind] = {"row": row, "va": va, "pages": [None] * (_round(self.slots * row, self.gran) // self.gran)}
 
-    def bytes(self) -> int:
-        return sum(k["size"] for k in self.kinds.values())
+    @property
+    def mapped(self) -> bool:
+        return self.active > 0
 
-    def _pages(self):
-        for k in self.kinds.values():
-            for va in k["vas"]:
-                for off in range(0, k["size"], self.gran):
-                    yield va + off
+    def bytes(self, n: int | None = None) -> int:
+        n = self.slots if n is None else n
+        return sum(_round(n * k["row"], self.gran) for k in self.kinds.values())
 
     def map_dummy(self, dev: int) -> None:
-        """Back every bank address with one shared page: kernels (e.g. FlashInfer's autotuner, which
-        routes to random expert rows) must never touch unmapped memory."""
         drv = _drv()
-        if self.dummy is None:
-            self.dummy = drv.create(self.gran, dev)
-        for p in self._pages():
-            drv.map(p, self.gran, self.dummy)
         for k in self.kinds.values():
-            for va in k["vas"]:
-                drv.set_access(va, k["size"], dev)
+            for i in range(len(k["pages"])):
+                drv.map(k["va"] + i * self.gran, self.gran, self.dummy)
+            drv.set_access(k["va"], len(k["pages"]) * self.gran, dev)
 
-    def unmap_dummy(self) -> None:
+    def resize(self, n: int, dev: int) -> None:
+        """Back slots [0, n) with real pages and the rest with the dummy. The caller has evicted
+        every expert in slots >= n and synchronised."""
         drv = _drv()
-        for p in self._pages():
-            drv.unmap(p, self.gran)
-
-    def map(self, dev: int) -> None:
-        if self.mapped:
-            return
-        drv = _drv()
-        torch.cuda.synchronize()
-        self.unmap_dummy()
         for k in self.kinds.values():
-            k["handle"] = drv.create(k["size"], dev)
-            for va in k["vas"]:
-                drv.map(va, k["size"], k["handle"])
-                drv.set_access(va, k["size"], dev)
-        self.mapped = True
-
-    def unmap(self) -> None:
-        if not self.mapped:
-            return
-        drv = _drv()
-        torch.cuda.synchronize()
-        for k in self.kinds.values():
-            for va in k["vas"]:
-                drv.unmap(va, k["size"])
-            drv.release(k["handle"])
-            k["handle"] = None
-        self.mapped = False
-        self.map_dummy(torch.cuda.current_device())
+            need = _round(n * k["row"], self.gran) // self.gran
+            for i, h in enumerate(k["pages"]):
+                va = k["va"] + i * self.gran
+                if i < need and h is None:
+                    new = drv.create(self.gran, dev)
+                    drv.unmap(va, self.gran)
+                    drv.map(va, self.gran, new)
+                    drv.set_access(va, self.gran, dev)
+                    k["pages"][i] = new
+                elif i >= need and h is not None:
+                    drv.unmap(va, self.gran)
+                    drv.release(h)
+                    drv.map(va, self.gran, self.dummy)
+                    drv.set_access(va, self.gran, dev)
+                    k["pages"][i] = None
+        self.active = n
 
 
 class LayerCache:
@@ -172,7 +155,14 @@ class ExpertCache:
         # per layer: slot -> expert, and (layer idx, expert) -> slot
         self.slot_owner: list[list[int | None]] = []
         self.where: dict[tuple[int, int], int] = {}
-        self.dummy = None
+        self.dummy = _drv().create(self.gran, self.dev)
+        self.active = 0                      # bank slots per layer currently backed by memory
+        self.load_all = None                 # int32 [layers, 256 + B]: every layer's counters
+        self.trace = None                    # per-step routing trace while recording
+        self.pending: list = []              # (event, pinned counters, ntok) not yet read
+        self.prev = None
+        self.engine = None                   # the live policy engine (cache mode)
+        self.profile = "full"
         ExpertCache._instance = self
 
     # ---- build (after load_model, before KV / graph capture) --------------------------------
@@ -190,7 +180,11 @@ class ExpertCache:
         import ctypes
         segs = {int(p): (int(d.handle[1]), int(d.handle[3])) for p, d in CuMemAllocator.get_instance().pointer_to_data.items()}
         self.aliased = self.copied = 0
-        for runner in runners:
+        moe = [r for r in runners if type(getattr(r.routed_experts, "quant_method", None)).__name__ == "ModelOptNvFp4FusedMoE"
+               and hasattr(r.routed_experts, "w13_weight") and r.routed_experts.w13_weight.shape[0] == N_EXPERTS]
+        self.load_all = torch.zeros(len(moe), N_EXPERTS + self.slots, dtype=torch.int32, device="cuda")
+        self.phys_all = torch.arange(N_EXPERTS, dtype=torch.int64, device="cuda").repeat(len(moe), 1).unsqueeze(2).contiguous()
+        for runner in moe:
             layer = runner.routed_experts
             qm = getattr(layer, "quant_method", None)
             if type(qm).__name__ != "ModelOptNvFp4FusedMoE" or not hasattr(layer, "w13_weight"):
@@ -198,7 +192,7 @@ class ExpertCache:
             if layer.w13_weight.shape[0] != N_EXPERTS:
                 continue
             lc = LayerCache(len(self.layers), getattr(layer, "layer_name", "?"), layer, runner)
-            bank = Bank(self.slots, self.gran)
+            bank = Bank(self.slots, self.gran, self.dummy)
             for kind in BIG:
                 old = getattr(layer, kind)
                 rest = tuple(old.shape[1:])
@@ -253,8 +247,8 @@ class ExpertCache:
                 t = getattr(fe, attr, None)
                 if isinstance(t, torch.Tensor) and t.dim() == 1 and t.shape[0] == N_EXPERTS:
                     setattr(fe, attr, torch.cat([t, t[:1].expand(self.slots)]).contiguous())
-            lc.phys = torch.arange(N_EXPERTS, dtype=torch.int64, device="cuda").unsqueeze(1).contiguous()
-            lc.load = torch.zeros(N_EXPERTS + self.slots, dtype=torch.int32, device="cuda")
+            lc.phys = self.phys_all[len(self.layers)]          # [256, 1], a contiguous view
+            lc.load = self.load_all[len(self.layers)]          # a contiguous row view
             st = EplbLayerState()
             st.expert_load_view = lc.load
             st.logical_to_physical_map = lc.phys
@@ -267,7 +261,6 @@ class ExpertCache:
             self.slot_owner.append([None] * self.slots)
         t1 = time.time()
         for b in self.banks:
-            b.dummy = self.dummy = self.dummy or _drv().create(self.gran, self.dev)
             b.map_dummy(self.dev)
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -277,16 +270,30 @@ class ExpertCache:
         log.warning("expert cache layout built: %s", out)
         return out
 
-    def bank_bytes(self) -> int:
-        return sum(b.bytes() for b in self.banks)
+    def bank_bytes(self, n: int | None = None) -> int:
+        return sum(b.bytes(n) for b in self.banks)
+
+    def resize(self, n: int) -> dict:
+        """Back n slots per layer (0..B) while serving: evict what lives in dropped slots first."""
+        n = max(0, min(int(n), self.slots))
+        t = time.time()
+        for l, owners in enumerate(self.slot_owner):
+            for slot in range(n, self.slots):
+                if owners[slot] is not None:
+                    self.evict(l, owners[slot])
+        torch.cuda.synchronize()             # no step may still read a dropped slot
+        for b in self.banks:
+            b.resize(n, self.dev)
+        torch.cuda.synchronize()
+        self.active = n
+        return {"slots": n, "gib": round(self.bank_bytes(n) / 2**30, 2), "s": round(time.time() - t, 2)}
 
     def bank_map(self, on: bool) -> None:
-        for b in self.banks:
-            b.map(self.dev) if on else b.unmap()
+        self.resize(self.slots if on else 0)
 
     @property
     def bank_mapped(self) -> bool:
-        return bool(self.banks) and self.banks[0].mapped
+        return self.active > 0
 
     # ---- rows: GPU <-> host (the master copy) -------------------------------------------------
     def move_rows(self, where: str) -> None:
@@ -322,6 +329,7 @@ class ExpertCache:
     # ---- slots ----------------------------------------------------------------------------------
     def place(self, layer: int, expert: int, slot: int, stream: int = 0) -> None:
         """Copy (layer, expert) into a bank slot and point the map at it (caller orders streams)."""
+        assert slot < self.active, (slot, self.active)
         lc = self.layers[layer]
         prev = self.slot_owner[layer][slot]
         if prev is not None:
@@ -344,8 +352,92 @@ class ExpertCache:
         self.slot_owner[layer][slot] = None
 
     def clear(self) -> None:
-        for (l, e) in list(self.where):
-            self.evict(l, e)
+        """Everything back to the host rows (identity map), all slots free."""
+        self.engine = None
+        torch.cuda.synchronize()
+        self.phys_all.copy_(torch.arange(N_EXPERTS, device="cuda").repeat(len(self.layers), 1).unsqueeze(2))
+        self.where.clear()
+        for owners in self.slot_owner:
+            owners[:] = [None] * len(owners)
+        torch.cuda.synchronize()
+
+    def place_top(self, n: int) -> float:
+        """Static placement of each layer's n most-used experts (the counters since boot are the prior).
+        Returns the share of counted uses those experts covered."""
+        c = self.counts()
+        self.clear()
+        n = min(int(n), self.active)
+        if not n:
+            return 0.0
+        top = torch.topk(c, n, dim=1).indices.tolist()
+        for l, experts in enumerate(top):
+            for slot, e in enumerate(experts):
+                self.place(l, e, slot)
+        torch.cuda.synchronize()
+        tot = int(c.sum())
+        return sum(int(c[l, experts].sum()) for l, experts in enumerate(top)) / max(tot, 1)
+
+    def set_profile(self, profile: str) -> dict:
+        """full: all experts on the GPU. offloaded: all on host. cache: on host + a bank of
+        PAPE_EXPERT_CACHE_ACTIVE (default: all B) slots per layer, warm-started from the counters,
+        kept current by the engine (policy PAPE_EXPERT_CACHE_POLICY, default lru)."""
+        t = time.time()
+        if profile not in ("full", "offloaded", "cache"):
+            raise ValueError("profile must be full, offloaded or cache")
+        self.clear()
+        self.resize(0)
+        if profile == "full":
+            self.move_rows("gpu")
+            self.profile = "full"
+            return {"profile": "full", "s": round(time.time() - t, 2)}
+        self.move_rows("host")
+        if profile == "offloaded":
+            self.profile = "offloaded"
+            return {"profile": "offloaded", "s": round(time.time() - t, 2)}
+        n = int(os.environ.get("PAPE_EXPERT_CACHE_ACTIVE", self.slots))
+        self.resize(n)
+        cover = self.place_top(n)
+        self.engine = Engine(self, os.environ.get("PAPE_EXPERT_CACHE_POLICY", "lru"),
+                             int(os.environ.get("PAPE_EXPERT_CACHE_BUDGET", "2")))
+        self.profile = "cache"
+        return {"profile": "cache", "slots": n, "gib": round(self.bank_bytes(n) / 2**30, 2),
+                "warm_cover": round(cover, 3), "s": round(time.time() - t, 2)}
+
+    # ---- per-step hook (plugin wraps Worker.execute_model) ------------------------------------
+    def on_step(self, ntok: int) -> None:
+        if self.engine is not None:
+            self.engine.on_step(ntok)
+        if self.trace is None:
+            return
+        self._drain(block=False)
+        buf = torch.empty_like(self.load_all, device="cpu", pin_memory=True)
+        buf.copy_(self.load_all, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        self.pending.append((ev, buf, ntok))
+
+    def _drain(self, block: bool) -> None:
+        while self.pending and (block or self.pending[0][0].query()):
+            ev, buf, ntok = self.pending.pop(0)
+            ev.synchronize()
+            cur = buf[:, :N_EXPERTS].to(torch.int64)
+            if self.prev is not None:
+                d = cur - self.prev
+                used = [torch.nonzero(row).flatten().tolist() for row in d]
+                cnt = [row[row > 0].tolist() for row in d]
+                self.trace.append((ntok, used, cnt))
+            self.prev = cur
+
+    def trace_start(self) -> None:
+        self.trace, self.pending, self.prev = [], [], None
+
+    def trace_stop(self, path: str) -> dict:
+        import pickle
+        self._drain(block=True)
+        tr, self.trace = self.trace, None
+        with open(path, "wb") as f:
+            pickle.dump({"layers": len(self.layers), "experts": N_EXPERTS, "steps": tr}, f)
+        return {"steps": len(tr), "path": path, "decode_steps": sum(1 for t in tr if t[0] <= 64)}
 
     def counts(self) -> torch.Tensor:
         """Logical use counts [layers, 256] (hits counted at their slot are folded back)."""
@@ -371,7 +463,7 @@ class ExpertCacheExtension:
     def ec_status(self) -> dict:
         ec = self._ec()
         free, _ = torch.cuda.mem_get_info(ec.dev)
-        return {"layers": len(ec.layers), "slots": ec.slots, "bank_mapped": ec.bank_mapped,
+        return {"layers": len(ec.layers), "slots": ec.slots, "active": ec.active, "bank_mapped": ec.bank_mapped,
                 "bank_gib": round(ec.bank_bytes() / 2**30, 2), "rows": ec.rows_where, "cached": len(ec.where),
                 "free_mib": free >> 20}
 
@@ -395,7 +487,7 @@ class ExpertCacheExtension:
         ec = self._ec()
         c = ec.counts()
         ec.clear()
-        n = min(int(n), ec.slots)
+        n = min(int(n), ec.active)
         top = torch.topk(c, n, dim=1).indices.tolist() if n else [[] for _ in ec.layers]
         t = time.time()
         for l, experts in enumerate(top):
@@ -406,6 +498,32 @@ class ExpertCacheExtension:
         hit = sum(int(c[l, experts].sum()) for l, experts in enumerate(top) if experts)
         return {**self.ec_status(), "placed": n * len(top), "s": round(time.time() - t, 2),
                 "static_hit_rate_on_counts": round(hit / max(tot, 1), 4)}
+
+    def ec_resize(self, n: str) -> dict:
+        ec = self._ec()
+        r = ec.resize(int(n))
+        return {**self.ec_status(), "resize": r}
+
+    def ec_record(self, on: str) -> dict:
+        self._ec().record.fill_(on == "1")
+        return self.ec_status()
+
+    def ec_trace(self, cmd: str) -> dict:
+        ec = self._ec()
+        if cmd == "start":
+            ec.trace_start()
+            return {"trace": "recording"}
+        return ec.trace_stop(cmd)          # cmd = output path
+
+    def ec_engine(self, cmd: str) -> dict:
+        """'start:<policy>:<budget>' | 'stop' | 'status'."""
+        ec = self._ec()
+        if cmd.startswith("start"):
+            _, pol, budget = (cmd.split(":") + ["lru", "2"])[:3]
+            ec.engine = Engine(ec, pol or "lru", int(budget or 2))
+        elif cmd == "stop":
+            ec.engine = None
+        return ec.engine.status() if ec.engine else {"engine": None}
 
     def ec_place(self, layer: str, expert: str, slot: str) -> dict:
         ec = self._ec()
@@ -439,3 +557,160 @@ class ExpertCacheExtension:
                 # mean fraction of a layer's uses covered by its top-k experts
                 "coverage_top": {k: round(float(cum[k - 1]), 3) for k in (8, 16, 32, 64, 96, 128, 192)},
                 "raw": c.tolist() if reset == "dump" else None}
+
+
+class Engine:
+    """Swaps experts in and out of the bank while vLLM serves (cache mode).
+
+    Per engine step (called after Worker.execute_model enqueued the step):
+      1. async copy of every layer's use counters to a pinned ring buffer (no sync);
+      2. for each earlier step whose copy has landed: per-layer usage -> policy.advance(), which
+         decides promotions/evictions (one or two steps late: fine, nothing blocks);
+      3. evictions: the map entry goes back to the host row at once (an H2D on the compute stream,
+         ordered before any later step), and the slot is freed only after an event recorded behind
+         that upload, i.e. once no step can still read it;
+      4. promotions: copied host row -> free slot on a side stream after that event; the map entry
+         is pointed at the slot only on a LATER step, once the copy's own event has completed.
+    The compute stream never waits on a copy."""
+
+    def __init__(self, ec: "ExpertCache", policy: str = "lru", budget: int = 2, prefill_tok: int = 64):
+        from pape_vllm_ext import cache_policy as cp
+        self.ec, self.budget, self.prefill_tok = ec, budget, prefill_tok
+        mk = {"lru": lambda: cp.LRU(ec.active), "slru": lambda: cp.SLRU(ec.active),
+              "classlru": lambda: cp.ClassLRU(ec.active, 64.0), "classlru-admit": lambda: cp.ClassLRU(ec.active, 64.0, admit=True),
+              "lfu": lambda: cp.LFUDecay(ec.active, 256.0)}[policy]
+        self.policy_name = policy
+        self.pol = [mk() for _ in ec.layers]
+        for l, pol in enumerate(self.pol):                  # start from what is already placed
+            pol.res = {e for e in ec.slot_owner[l][: ec.active] if e is not None}
+            if hasattr(pol, "od"):
+                for e in pol.res:
+                    pol.od[e] = None
+            if hasattr(pol, "prob"):
+                for e in pol.res:
+                    pol.prob[e] = None
+        self.side = torch.cuda.Stream()
+        self.t = 0
+        self.ring: list = []                                # (event, pinned counters, ntok, owners snapshot)
+        self.prev = None
+        self.free: list[list[int]] = [[s for s in range(ec.active) if ec.slot_owner[l][s] is None] for l in range(len(ec.layers))]
+        self.reserved: list[tuple] = []                     # (event, [(l, slot)]) slots freed once event done
+        self.inflight: list[tuple] = []                     # (event, [(l, e, slot)]) copies to publish when done
+        self.stats = {"steps": 0, "decode_hits": 0, "decode_uses": 0, "promoted": 0, "evicted": 0, "late_ms": 0.0}
+        self.phys_host = ec.phys_all.cpu()                  # mirror of the device map
+        self.pinned: list = []                              # pinned upload buffers in flight
+
+    def _upload_map(self) -> torch.cuda.Event:
+        buf = torch.empty_like(self.phys_host, pin_memory=True)
+        buf.copy_(self.phys_host)
+        self.ec.phys_all.copy_(buf, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        self.pinned.append((ev, buf))
+        while self.pinned and self.pinned[0][0].query():
+            self.pinned.pop(0)
+        return ev
+
+    def on_step(self, ntok: int) -> None:
+        t0 = time.time()
+        ec = self.ec
+        buf = torch.empty_like(ec.load_all, device="cpu", pin_memory=True)
+        buf.copy_(ec.load_all, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        self.ring.append((ev, buf, ntok, [list(o) for o in ec.slot_owner]))
+        # publish finished copies: point the map at their slots
+        changed = False
+        while self.inflight and self.inflight[0][0].query():
+            _, moves = self.inflight.pop(0)
+            for l, e, slot in moves:
+                if ec.slot_owner[l][slot] == e and self.pol[l].res.__contains__(e):
+                    self.phys_host[l, e, 0] = N_EXPERTS + slot
+                    ec.where[(l, e)] = slot
+                    changed = True
+        # free slots whose evictions are now invisible to every step
+        while self.reserved and self.reserved[0][0].query():
+            _, slots = self.reserved.pop(0)
+            for l, slot in slots:
+                if ec.slot_owner[l][slot] is None:
+                    self.free[l].append(slot)
+        # learn from steps whose counters have landed
+        evict_now, promote_now = [], []
+        while self.ring and self.ring[0][0].query():
+            _, b, n, owners = self.ring.pop(0)
+            cur = b.to(torch.int64)
+            if self.prev is not None:
+                d = (cur - self.prev) % (1 << 32)             # int32 counters wrap
+                learn = n <= self.prefill_tok
+                self.t += 1
+                for l in range(len(ec.layers)):
+                    row = d[l]
+                    used: dict[int, int] = {}
+                    for idx in torch.nonzero(row[:N_EXPERTS]).flatten().tolist():
+                        used[idx] = used.get(idx, 0) + int(row[idx])
+                    hit = 0
+                    for idx in torch.nonzero(row[N_EXPERTS:]).flatten().tolist():
+                        e = owners[l][idx]
+                        if e is not None:
+                            used[e] = used.get(e, 0) + int(row[N_EXPERTS + idx])
+                            hit += 1
+                    if learn:
+                        self.stats["decode_hits"] += hit
+                        self.stats["decode_uses"] += len(used)
+                    es = sorted(used)
+                    ins, outs = self.pol[l].advance(es, [used[e] for e in es], self.t, learn, self.budget)
+                    for e in outs:
+                        evict_now.append((l, e))
+                    for e in ins:
+                        promote_now.append((l, e))
+            self.prev = cur
+        if evict_now or promote_now:
+            freed = []
+            for l, e in evict_now:
+                slot = ec.where.pop((l, e), None)
+                if slot is None:                              # promotion never published: find it
+                    slot = next((s for s, o in enumerate(ec.slot_owner[l]) if o == e), None)
+                self.phys_host[l, e, 0] = e
+                if slot is not None:
+                    ec.slot_owner[l][slot] = None
+                    freed.append((l, slot))
+                self.stats["evicted"] += 1
+            evt = self._upload_map()
+            changed = False
+            if freed:
+                self.reserved.append((evt, freed))
+            moves = []
+            for l, e in promote_now:
+                if not self.free[l]:
+                    self.pol[l].res.discard(e)                # no slot yet: retry when it's used again
+                    continue
+                slot = self.free[l].pop()
+                ec.slot_owner[l][slot] = e
+                moves.append((l, e, slot))
+            if moves:
+                self.side.wait_event(evt)
+                with torch.cuda.stream(self.side):
+                    sp = self.side.cuda_stream
+                    for l, e, slot in moves:
+                        lc = ec.layers[l]
+                        for r in lc.rows.values():
+                            memcpy(r["va"] + r["own"] + slot * r["row"], r["va"] + e * r["row"], r["row"], sp)
+                        for kind in SMALL:
+                            tt = getattr(lc.layer, kind, None)
+                            if isinstance(tt, torch.Tensor) and tt.dim() >= 1 and tt.shape[0] == N_EXPERTS + ec.slots:
+                                tt[N_EXPERTS + slot].copy_(tt[e])
+                done = torch.cuda.Event()
+                done.record(self.side)
+                self.inflight.append((done, moves))
+                self.stats["promoted"] += len(moves)
+        if changed:
+            self._upload_map()
+        self.stats["steps"] += 1
+        self.stats["late_ms"] += (time.time() - t0) * 1000
+
+    def status(self) -> dict:
+        s = dict(self.stats)
+        s["hit_rate"] = round(s["decode_hits"] / max(1, s["decode_uses"]), 4)
+        s["host_ms_per_step"] = round(s.pop("late_ms") / max(1, s["steps"]), 3)
+        s["policy"], s["budget"] = self.policy_name, self.budget
+        return s

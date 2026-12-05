@@ -27,4 +27,16 @@ def register() -> None:
 
     load_model._pape = True
     Worker.load_model = load_model
+
+    orig_exec = Worker.execute_model
+
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        out = orig_exec(self, scheduler_output, *args, **kwargs)
+        from pape_vllm_ext.expert_cache import ExpertCache
+        ec = ExpertCache._instance
+        if ec is not None:
+            ec.on_step(int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0))
+        return out
+
+    Worker.execute_model = execute_model
     log.warning("pape plugin: expert cache layout enabled (%d slots)", slots)

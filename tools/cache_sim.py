@@ -1,0 +1,115 @@
+"""Offline expert-cache simulator for a routing trace from pape_vllm_ext (ec_trace).
+
+Replays per-step routing (which experts each MoE layer used, per engine step) through cache
+policies with the mechanics of our vLLM cache:
+  * a miss in step t is read zero-copy from host during step t;
+  * promotions happen BETWEEN steps (after t, visible from t+1), at most `budget` per step
+    (each is a 1.69 MiB host->GPU copy, ~65 us at 26.7 GB/s);
+  * steps with more than `prefill_tok` tokens can be kept out of the policy (no promotions, no
+    recency/frequency updates), like upstream llama.cpp.
+Per-layer banks of `slots` experts (the FlashInfer workspace rules out one shared bank).
+
+Usage: python3 cache_sim.py trace.pkl [--slots 32,64,96] [--budget 64]
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import pickle
+import os
+import sys
+from collections import OrderedDict
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from pape_vllm_ext.cache_policy import LRU, SLRU, ClassLRU, LFUDecay, Static  # noqa: E402
+
+
+def belady_hits(seq, slots):
+    """Belady (MIN) on per-step expert sets with unlimited promotions between steps: an upper bound.
+    Keeps the `slots` experts whose next use is soonest."""
+    import bisect
+    pos: dict[int, list[int]] = {}
+    for i, used in enumerate(seq):
+        for e in used:
+            pos.setdefault(e, []).append(i)
+
+    def nxt(e, i):
+        p = pos.get(e, [])
+        j = bisect.bisect_right(p, i)
+        return p[j] if j < len(p) else math.inf
+
+    res: set[int] = set()
+    hits = uses = 0
+    for i, used in enumerate(seq):
+        u = set(used)
+        hits += len(u & res)
+        uses += len(u)
+        pool = res | u
+        if len(pool) > slots:
+            res = set(sorted(pool, key=lambda e: nxt(e, i))[:slots])
+        else:
+            res = pool
+    return hits, uses
+
+
+def run(trace, slots_list, budget, prefill_tok):
+    steps = trace["steps"]
+    L = trace["layers"]
+    decode = [s for s in steps if s[0] <= prefill_tok]
+    print(f"trace: {len(steps)} steps ({len(decode)} decode <= {prefill_tok} tokens), {L} layers")
+    uniq = sum(len(s[1][l]) for s in decode for l in range(L)) / max(1, len(decode) * L)
+    print(f"mean unique experts per layer per decode step: {uniq:.1f}")
+    totals = [[0] * 256 for _ in range(L)]
+    for s in steps:
+        for l in range(L):
+            for e, c in zip(s[1][l], s[2][l]):
+                totals[l][int(e)] += int(c)
+    print(f"\n{'policy':<22}" + "".join(f"{'slots ' + str(n):>26}" for n in slots_list))
+    print(f"{'':<22}" + "".join(f"{'hit%':>9}{'miss/st':>9}{'promo/st':>8}" for _ in slots_list))
+    makers = [
+        ("lru", lambda n, l: LRU(n)),
+        ("slru", lambda n, l: SLRU(n)),
+        ("classlru-h64", lambda n, l: ClassLRU(n, 64)),
+        ("classlru-h256", lambda n, l: ClassLRU(n, 256)),
+        ("classlru-h64-admit", lambda n, l: ClassLRU(n, 64, admit=True)),
+        ("lfu-decay-h256", lambda n, l: LFUDecay(n, 256)),
+        ("lfu-decay-h1024", lambda n, l: LFUDecay(n, 1024)),
+        ("static-oracle", lambda n, l: Static(n, totals[l])),
+    ]
+    for name, mk in makers:
+        row = f"{name:<22}"
+        for n in slots_list:
+            pols = [mk(n, l) for l in range(L)]
+            hits = uses = misses_dec = promos = 0
+            for t, (ntok, used, cnt) in enumerate(steps):
+                is_dec = ntok <= prefill_tok
+                for l in range(L):
+                    u = [int(e) for e in used[l]]
+                    h = sum(1 for e in u if e in pols[l].res)
+                    if is_dec:
+                        hits += h
+                        uses += len(u)
+                        misses_dec += len(u) - h
+                    promos += pols[l].step(u, cnt[l], t, learn=is_dec, budget=budget)
+            row += f"{100 * hits / max(uses, 1):>9.1f}{misses_dec / max(len(decode), 1):>9.1f}{promos / max(len(steps), 1):>8.1f}"
+        print(row, flush=True)
+    row = f"{'belady (upper bound)':<22}"
+    for n in slots_list:
+        h = u = 0
+        for l in range(L):
+            seq = [[int(e) for e in s[1][l]] for s in decode]
+            a, b = belady_hits(seq, n)
+            h += a
+            u += b
+        row += f"{100 * h / max(u, 1):>9.1f}{(u - h) / max(len(decode), 1):>9.1f}{'':>8}"
+    print(row)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("trace")
+    ap.add_argument("--slots", default="32,64,96")
+    ap.add_argument("--budget", type=int, default=64, help="promotions per layer per step")
+    ap.add_argument("--prefill-tok", type=int, default=64)
+    a = ap.parse_args()
+    run(pickle.load(open(a.trace, "rb")), [int(x) for x in a.slots.split(",")], a.budget, a.prefill_tok)
