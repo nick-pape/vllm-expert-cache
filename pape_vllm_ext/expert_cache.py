@@ -62,6 +62,21 @@ def memcpy(dst: int, src: int, size: int, stream: int = 0) -> None:
     _check(cu.cuMemcpyAsync(cu.CUdeviceptr(dst), cu.CUdeviceptr(src), size, cu.CUstream(stream)))
 
 
+def memcpy_batch(dsts: list[int], srcs: list[int], sizes: list[int], stream: int) -> None:
+    """Many pointer-to-pointer copies in one driver call (cuMemcpyBatchAsync, CUDA >= 12.8),
+    executed in stream order as a whole."""
+    if not dsts:
+        return
+    cu = _cu()
+    attr = cu.CUmemcpyAttributes()
+    attr.srcAccessOrder = cu.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+    res = cu.cuMemcpyBatchAsync([cu.CUdeviceptr(d) for d in dsts], [cu.CUdeviceptr(s) for s in srcs], sizes,
+                                len(dsts), [attr], [0], 1, cu.CUstream(stream))
+    err = res[0] if isinstance(res, tuple) else res
+    if err != cu.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuMemcpyBatchAsync: {err}")
+
+
 class _Ptr:
     """Lets torch.as_tensor wrap raw device memory without copying."""
 
@@ -163,6 +178,11 @@ class ExpertCache:
         self.prev = None
         self.engine = None                   # the live policy engine (cache mode)
         self.profile = "full"
+        # Prefill staging (#208 follow-up 3): rows [256+B, 512+B) per layer, backed in cache/offloaded
+        # mode by two buffers alternating between layers; big eager steps read experts from there.
+        self.stage = os.environ.get("PAPE_EXPERT_CACHE_STAGE", "0") == "1"
+        self.rows_total = N_EXPERTS + slots + (N_EXPERTS if self.stage else 0)
+        self.stager = None
         ExpertCache._instance = self
 
     # ---- build (after load_model, before KV / graph capture) --------------------------------
@@ -180,10 +200,12 @@ class ExpertCache:
         import ctypes
         segs = {int(p): (int(d.handle[1]), int(d.handle[3])) for p, d in CuMemAllocator.get_instance().pointer_to_data.items()}
         self.aliased = self.copied = 0
+        self.copied_info: list[dict] = []
         moe = [r for r in runners if type(getattr(r.routed_experts, "quant_method", None)).__name__ == "ModelOptNvFp4FusedMoE"
                and hasattr(r.routed_experts, "w13_weight") and r.routed_experts.w13_weight.shape[0] == N_EXPERTS]
         self.load_all = torch.zeros(len(moe), N_EXPERTS + self.slots, dtype=torch.int32, device="cuda")
         self.phys_all = torch.arange(N_EXPERTS, dtype=torch.int64, device="cuda").repeat(len(moe), 1).unsqueeze(2).contiguous()
+        self.phys_pf = (self.phys_all + N_EXPERTS + self.slots).contiguous()   # prefill map: staging rows
         for runner in moe:
             layer = runner.routed_experts
             qm = getattr(layer, "quant_method", None)
@@ -199,7 +221,9 @@ class ExpertCache:
                 row = old[0].numel() * old.element_size()
                 own = N_EXPERTS * row
                 assert own % self.gran == 0, (kind, own, self.gran)
-                total = own + _round(self.slots * row, self.gran)
+                bank_size = _round(self.slots * row, self.gran)
+                assert not self.stage or bank_size == self.slots * row, "staging needs B % 32 == 0"
+                total = own + bank_size + (own if self.stage else 0)
                 va = drv.reserve(total)
                 seg = segs.get(old.data_ptr())
                 if seg is not None and seg[0] == own:
@@ -211,14 +235,21 @@ class ExpertCache:
                     alias = {"old_va": old.data_ptr(), "slot": seg[1], "keep": old.data}
                     self.aliased += 1
                 else:                                                # shares a segment: copy (small)
+                    p0 = old.data_ptr()
+                    host = max((b for b in segs if b <= p0), default=None)
+                    if host is not None:
+                        names = [n for n, t in model.named_parameters() if t.is_cuda and host <= t.data_ptr() < host + segs[host][0]]
+                        self.copied_info.append({"kind": kind, "layer": lc.name, "seg_size": segs[host][0], "offset": p0 - host,
+                                                 "own": own, "others": [n for n in names if not n.endswith(kind)][:3]})
                     h = drv.create(own, self.dev)
                     drv.map(va, own, h)
                     drv.set_access(va, own, self.dev)
                     memcpy(va, old.data_ptr(), own)
                     alias = None
                     self.copied += 1
-                new = tensor_at(va, (N_EXPERTS + self.slots, *rest), old.dtype)
+                new = tensor_at(va, (self.rows_total, *rest), old.dtype)
                 lc.rows[kind] = {"va": va, "row": row, "own": own, "handle": h, "where": "gpu", "total": total,
+                                 "stage_va": va + own + bank_size if self.stage else None,
                                  "alias": alias}
                 bank.add(kind, row, va + own)
                 torch.cuda.synchronize()
@@ -230,7 +261,8 @@ class ExpertCache:
                 if old is None or old.dim() == 0 or old.shape[0] != N_EXPERTS:
                     continue
                 pad = old[:1].expand(self.slots, *old.shape[1:])
-                new = torch.cat([old.data, pad]).contiguous()
+                parts = [old.data, pad] + ([old.data] if self.stage else [])   # staging rows: e -> 256+B+e
+                new = torch.cat(parts).contiguous()
                 fused[kind] = new.clone()
                 replace_parameter(layer, kind, torch.nn.Parameter(new, requires_grad=False))
             qm._build_moe_kernel(layer)                         # the kernel captures the new tensors
@@ -262,12 +294,17 @@ class ExpertCache:
         t1 = time.time()
         for b in self.banks:
             b.map_dummy(self.dev)
+        if self.stage:
+            self.stager = Stager(self)
+            self.stager.map_dummy()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         free, _ = torch.cuda.mem_get_info(self.dev)
         out = {"dummy_map_s": round(time.time() - t1, 2), "layers": len(self.layers), "slots": self.slots, "aliased": self.aliased, "copied": self.copied, "bank_gib": round(self.bank_bytes() / 2**30, 2),
                "s": round(time.time() - t0, 1), "free_mib": free >> 20}
         log.warning("expert cache layout built: %s", out)
+        for ci in self.copied_info[:3]:
+            log.warning("expert cache: copied (shares a segment): %s", ci)
         return out
 
     def bank_bytes(self, n: int | None = None) -> int:
@@ -338,9 +375,10 @@ class ExpertCache:
             memcpy(r["va"] + r["own"] + slot * r["row"], r["va"] + expert * r["row"], r["row"], stream)
         for kind in SMALL:
             t = getattr(lc.layer, kind, None)
-            if isinstance(t, torch.Tensor) and t.dim() >= 1 and t.shape[0] == N_EXPERTS + self.slots:
+            if isinstance(t, torch.Tensor) and t.dim() >= 1 and t.shape[0] == self.rows_total:
                 t[N_EXPERTS + slot].copy_(t[expert])
         lc.phys[expert, 0] = N_EXPERTS + slot
+        self.phys_pf[layer, expert, 0] = N_EXPERTS + slot
         self.slot_owner[layer][slot] = expert
         self.where[(layer, expert)] = slot
 
@@ -349,6 +387,7 @@ class ExpertCache:
         if slot is None:
             return
         self.layers[layer].phys[expert, 0] = expert
+        self.phys_pf[layer, expert, 0] = N_EXPERTS + self.slots + expert
         self.slot_owner[layer][slot] = None
 
     def clear(self) -> None:
@@ -356,6 +395,7 @@ class ExpertCache:
         self.engine = None
         torch.cuda.synchronize()
         self.phys_all.copy_(torch.arange(N_EXPERTS, device="cuda").repeat(len(self.layers), 1).unsqueeze(2))
+        self.phys_pf.copy_(self.phys_all + N_EXPERTS + self.slots)
         self.where.clear()
         for owners in self.slot_owner:
             owners[:] = [None] * len(owners)
@@ -386,11 +426,15 @@ class ExpertCache:
             raise ValueError("profile must be full, offloaded or cache")
         self.clear()
         self.resize(0)
+        if self.stager is not None:
+            self.stager.enable(False)
         if profile == "full":
             self.move_rows("gpu")
             self.profile = "full"
             return {"profile": "full", "s": round(time.time() - t, 2)}
         self.move_rows("host")
+        if self.stager is not None:
+            self.stager.enable(True)
         if profile == "offloaded":
             self.profile = "offloaded"
             return {"profile": "offloaded", "s": round(time.time() - t, 2)}
@@ -407,6 +451,7 @@ class ExpertCache:
     def on_step(self, ntok: int) -> None:
         if self.engine is not None:
             self.engine.on_step(ntok)
+            return                       # the engine records the trace itself (it folds bank hits)
         if self.trace is None:
             return
         self._drain(block=False)
@@ -433,7 +478,8 @@ class ExpertCache:
 
     def trace_stop(self, path: str) -> dict:
         import pickle
-        self._drain(block=True)
+        if self.engine is None:
+            self._drain(block=True)
         tr, self.trace = self.trace, None
         with open(path, "wb") as f:
             pickle.dump({"layers": len(self.layers), "experts": N_EXPERTS, "steps": tr}, f)
@@ -538,6 +584,18 @@ class ExpertCacheExtension:
                                int(os.environ.get("PAPE_EXPERT_CACHE_BUDGET", "2")))
         return {**self.ec_status(), "warm_cover": round(cover, 3), "s": round(time.time() - t, 2)}
 
+    def ec_stage_min(self, n: str) -> dict:
+        """Tokens per step above which prefill staging is used (a huge value turns it off)."""
+        st = self._ec().stager
+        if st is None:
+            return {"stager": None}
+        st.min_tok = int(n)
+        return {"min_tok": st.min_tok, "active": st.active, **st.stats}
+
+    def ec_info(self) -> dict:
+        ec = self._ec()
+        return {"copied": ec.copied_info, "rows_total": ec.rows_total, "stage": ec.stage}
+
     def ec_place(self, layer: str, expert: str, slot: str) -> dict:
         ec = self._ec()
         ec.place(int(layer), int(expert), int(slot))
@@ -615,8 +673,24 @@ class Engine:
         self.reserved: list[tuple] = []            # (event, [(l, slot)]) reusable once event done
         self.inflight: list[tuple] = []            # (event, [(l, e, slot)]) to publish once done
         self.phys_host = ec.phys_all.cpu()
+        # copy geometry per layer: [(own base va, bank base va, row bytes)] for every per-expert tensor
+        self.geo = []
+        for lc in ec.layers:
+            g = [(r["va"], r["va"] + r["own"], r["row"]) for r in lc.rows.values()]
+            for kind in SMALL:
+                tt = getattr(lc.layer, kind, None)
+                if isinstance(tt, torch.Tensor) and tt.dim() >= 1 and tt.shape[0] == ec.rows_total:
+                    rb = tt[0].numel() * tt.element_size()
+                    g.append((tt.data_ptr(), tt.data_ptr() + N_EXPERTS * rb, rb))
+            self.geo.append(g)
+        self.slot_of = [[-1] * N_EXPERTS for _ in range(L)]         # expert -> slot (-1 none)
+        for l in range(L):
+            for slot, e in enumerate(ec.slot_owner[l]):
+                if e is not None:
+                    self.slot_of[l][e] = slot
         self.stats = {"steps": 0, "decode_hits": 0, "decode_uses": 0, "promoted": 0, "evicted": 0, "skipped": 0,
                       "ms": 0.0}
+        self.ph = {k: 0.0 for k in ("enqueue", "publish", "fold", "policy", "evict", "promote")}
 
     def _upload_map(self) -> torch.cuda.Event:
         ev0, i = self.mfree.pop(0)
@@ -624,6 +698,9 @@ class Engine:
             ev0.synchronize()                      # 16 uploads behind: effectively never waits
         self.mbuf[i].copy_(self.phys_host)
         self.ec.phys_all.copy_(self.mbuf[i], non_blocking=True)
+        if self.ec.stage:                          # on the GPU, in stream order
+            pa = self.ec.phys_all
+            self.ec.phys_pf.copy_(torch.where(pa < N_EXPERTS, pa + N_EXPERTS + self.ec.slots, pa))
         ev = torch.cuda.Event()
         ev.record()
         self.mfree.append((ev, i))
@@ -640,6 +717,7 @@ class Engine:
             self.ring.append((ev, i, ntok, self.owner.clone()))
         else:
             self.stats["skipped"] += 1             # ring full: this step goes uncounted
+        t1 = time.perf_counter(); self.ph["enqueue"] += t1 - t0
         changed = False
         while self.inflight and self.inflight[0][0].query():          # publish finished copies
             _, moves = self.inflight.pop(0)
@@ -648,13 +726,12 @@ class Engine:
                     self.phys_host[l, e, 0] = N_EXPERTS + slot
                     ec.where[(l, e)] = slot
                     changed = True
-        while self.reserved and self.reserved[0][0].query():          # slots no step can read now
-            _, slots = self.reserved.pop(0)
-            for l, slot in slots:
-                if int(self.owner[l, slot]) < 0:
-                    self.free[l].append(slot)
+        t2 = time.perf_counter(); self.ph["publish"] += t2 - t1
         promote_all, evict_all = [], []
-        while self.ring and self.ring[0][0].query():
+        tp = 0.0
+        # A big (prefill) step is in flight: leave learning and promotion copies for later, so
+        # they don't compete with its host reads on PCIe.
+        while ntok <= self.prefill_tok and self.ring and self.ring[0][0].query():
             _, i, n, owner = self.ring.pop(0)
             cur = self.cbuf[i].to(torch.int64)
             self.cfree.append(i)
@@ -665,32 +742,43 @@ class Engine:
                 valid = owner >= 0
                 logical.scatter_add_(1, owner.clamp(min=0), torch.where(valid, sl, torch.zeros_like(sl)))
                 used = logical > 0
+                if ec.trace is not None:                  # cache-mode trace: logical experts per step
+                    ec.trace.append((n, [torch.nonzero(r).flatten().tolist() for r in used],
+                                     [logical[l][used[l]].tolist() for l in range(self.L)]))
                 if n <= self.prefill_tok:
                     self.stats["decode_hits"] += int(((sl > 0) & valid).sum())
                     self.stats["decode_uses"] += int(used.sum())
                     self.t += 1
+                    tq = time.perf_counter()
                     pr, ev_ = self.pol.step(used, self.t)
+                    tp += time.perf_counter() - tq
                     if pr.any():
                         promote_all += pr.nonzero().tolist()
                     if ev_.any():
                         evict_all += ev_.nonzero().tolist()
             self.prev = cur
+        t3 = time.perf_counter(); self.ph["policy"] += tp; self.ph["fold"] += t3 - t2 - tp
         if evict_all or promote_all:
             freed = []
             for l, e in evict_all:
-                hit = (self.owner[l] == e).nonzero()
                 ec.where.pop((l, e), None)
                 self.phys_host[l, e, 0] = e
-                if len(hit):
-                    slot = int(hit[0])
+                slot = self.slot_of[l][e]
+                if slot >= 0:
+                    self.slot_of[l][e] = -1
                     self.owner[l, slot] = -1
                     ec.slot_owner[l][slot] = None
                     freed.append((l, slot))
                 self.stats["evicted"] += 1
             evt = self._upload_map()
             changed = False
-            if freed:
-                self.reserved.append((evt, freed))
+            # Freed slots are reusable at once: every copy into a slot runs on the side stream,
+            # which waits here for this upload (after it, no newly enqueued step reads the slot;
+            # steps enqueued before it finish before the event). FIFO keeps later copies behind it.
+            self.side.wait_event(evt)
+            for l, slot in freed:
+                self.free[l].append(slot)
+            t4 = time.perf_counter(); self.ph["evict"] += t4 - t3
             moves = []
             for l, e in promote_all:
                 if not self.free[l]:
@@ -698,24 +786,22 @@ class Engine:
                     continue
                 slot = self.free[l].pop()
                 self.owner[l, slot] = e
+                self.slot_of[l][e] = slot
                 ec.slot_owner[l][slot] = e
                 moves.append((l, e, slot))
             if moves:
-                self.side.wait_event(evt)
-                sp = self.side.cuda_stream
-                with torch.cuda.stream(self.side):
-                    for l, e, slot in moves:
-                        lc = ec.layers[l]
-                        for r in lc.rows.values():
-                            memcpy(r["va"] + r["own"] + slot * r["row"], r["va"] + e * r["row"], r["row"], sp)
-                        for kind in SMALL:
-                            tt = getattr(lc.layer, kind, None)
-                            if isinstance(tt, torch.Tensor) and tt.dim() >= 1 and tt.shape[0] == N_EXPERTS + ec.slots:
-                                tt[N_EXPERTS + slot].copy_(tt[e])
+                dsts, srcs, sizes = [], [], []
+                for l, e, slot in moves:
+                    for own, bank, rb in self.geo[l]:
+                        dsts.append(bank + slot * rb)
+                        srcs.append(own + e * rb)
+                        sizes.append(rb)
+                memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
                 done = torch.cuda.Event()
                 done.record(self.side)
                 self.inflight.append((done, moves))
                 self.stats["promoted"] += len(moves)
+            self.ph["promote"] += time.perf_counter() - t4
         if changed:
             self._upload_map()
         self.stats["steps"] += 1
@@ -726,4 +812,123 @@ class Engine:
         s["hit_rate"] = round(s["decode_hits"] / max(1, s["decode_uses"]), 4)
         s["host_ms_per_step"] = round(s.pop("ms") / max(1, s["steps"]), 3)
         s["policy"], s["budget"] = self.policy_name, self.budget
+        s["phase_ms"] = {k: round(v * 1000 / max(1, s["steps"]), 3) for k, v in self.ph.items()}
         return s
+
+
+class Stager:
+    """Prefill staging: for big eager steps (more tokens than any CUDA graph), each MoE layer reads
+    its non-cached experts from a GPU staging buffer instead of over PCIe tile by tile.
+
+    Two physical buffers per tensor kind (one layer's 256 experts each, 432 MiB per buffer) are
+    mapped permanently at the even / odd layers' staging rows. Layer l+1's non-bank experts are
+    copied into its buffer on a stage stream while layer l runs (after the event that layer l-1,
+    the buffer's previous user, finished); the compute stream waits for the copy before layer
+    l+1's experts run. The router uses the prefill map (bank slot if cached, else staging row) for
+    that call only. CUDA-graph steps and graph capture never take this path."""
+
+    def __init__(self, ec: "ExpertCache"):
+        self.ec = ec
+        self.min_tok = int(os.environ.get("PAPE_EXPERT_CACHE_STAGE_MIN", "512"))
+        self.active = False
+        self.bufs: list[dict] = []
+        self.stream = None
+        self.free_ev = [None, None]
+        self.ready: dict[int, torch.cuda.Event] = {}
+        self.stats = {"steps": 0, "layers": 0, "copied_experts": 0}
+        for l, lc in enumerate(ec.layers):
+            lc.runner._forward_impl = self._wrap(l, lc.runner._forward_impl)
+
+    def _pages(self):
+        for lc in self.ec.layers:
+            for r in lc.rows.values():
+                for off in range(0, r["own"], self.ec.gran):
+                    yield r["stage_va"] + off
+
+    def map_dummy(self) -> None:
+        drv = _drv()
+        for p in self._pages():
+            drv.map(p, self.ec.gran, self.ec.dummy)
+        for lc in self.ec.layers:
+            for r in lc.rows.values():
+                drv.set_access(r["stage_va"], r["own"], self.ec.dev)
+
+    def enable(self, on: bool) -> None:
+        if on == self.active:
+            return
+        drv = _drv()
+        torch.cuda.synchronize()
+        for p in self._pages():
+            drv.unmap(p, self.ec.gran)
+        if on:
+            kinds = list(self.ec.layers[0].rows)
+            self.bufs = [{k: drv.create(self.ec.layers[0].rows[k]["own"], self.ec.dev) for k in kinds} for _ in range(2)]
+            for l, lc in enumerate(self.ec.layers):
+                for k, r in lc.rows.items():
+                    drv.map(r["stage_va"], r["own"], self.bufs[l % 2][k])
+                    drv.set_access(r["stage_va"], r["own"], self.ec.dev)
+            self.stream = torch.cuda.Stream()
+            self.free_ev, self.ready = [None, None], {}
+        else:
+            for b in self.bufs:
+                for h in b.values():
+                    drv.release(h)
+            self.bufs = []
+            self.map_dummy()
+        self.active = on
+
+    def _issue(self, l: int) -> None:
+        """Copy layer l's non-bank experts into its staging rows on the stage stream."""
+        ec = self.ec
+        if l in self.ready or l >= len(ec.layers):
+            return
+        eng = ec.engine
+        if eng is not None:
+            experts = [e for e in range(N_EXPERTS) if int(eng.phys_host[l, e, 0]) < N_EXPERTS]
+        else:
+            experts = list(range(N_EXPERTS))
+        fe = self.free_ev[l % 2]
+        if fe is not None:
+            self.stream.wait_event(fe)
+        dsts, srcs, sizes = [], [], []
+        for r in ec.layers[l].rows.values():
+            i = 0
+            while i < len(experts):                    # coalesce runs of consecutive experts
+                j = i
+                while j + 1 < len(experts) and experts[j + 1] == experts[j] + 1:
+                    j += 1
+                dsts.append(r["stage_va"] + experts[i] * r["row"])
+                srcs.append(r["va"] + experts[i] * r["row"])
+                sizes.append((j - i + 1) * r["row"])
+                i = j + 1
+        memcpy_batch(dsts, srcs, sizes, self.stream.cuda_stream)
+        ev = torch.cuda.Event()
+        ev.record(self.stream)
+        self.ready[l] = ev
+        self.stats["copied_experts"] += len(experts)
+
+    def _wrap(self, l, orig):
+        def impl(hidden_states, router_logits, *args, **kwargs):
+            if (not self.active or hidden_states.shape[0] < self.min_tok
+                    or torch.cuda.is_current_stream_capturing()):
+                return orig(hidden_states, router_logits, *args, **kwargs)
+            cur = torch.cuda.current_stream()
+            if l == 0:
+                self.ready = {}
+                self.stats["steps"] += 1
+            self._issue(l)
+            self._issue(l + 1)          # buffer of layer l-1, finished: overlaps this layer
+            cur.wait_event(self.ready.pop(l))
+            st = self.ec.layers[l].runner.router.eplb_state
+            dec = st.logical_to_physical_map
+            st.logical_to_physical_map = self.ec.phys_pf[l]
+            try:
+                out = orig(hidden_states, router_logits, *args, **kwargs)
+            finally:
+                st.logical_to_physical_map = dec
+            ev = torch.cuda.Event()
+            ev.record(cur)
+            self.free_ev[l % 2] = ev
+            self.stats["layers"] += 1
+            return out
+        return impl
