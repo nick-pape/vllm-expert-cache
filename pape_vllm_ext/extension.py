@@ -18,10 +18,14 @@ class PapeExtension(ExpertOffloadExtension, ExpertCacheExtension):
             return ExpertOffloadExtension.set_expert_profile(self, profile)
         torch.cuda.empty_cache()                      # cached-but-free blocks count as free here
         free, _ = torch.cuda.mem_get_info(ec.dev)
-        need = sum(r["own"] for lc in ec.layers for r in lc.rows.values()) if profile == "full" and ec.rows_where == "host" else 0
-        if need and free + ec.bank_bytes(ec.active) < need + 512 * 2**20:
+        need = sum(r["own"] for lc in ec.layers for r in lc.rows.values()
+                   if not (r["alias"] and r["alias"].get("pinned_gpu"))) if profile == "full" and ec.rows_where == "host" else 0
+        # what the switch frees before it restores: the bank and the staging buffers
+        st = ec.stager
+        freed = ec.bank_bytes(ec.active) + (2 * sum(r["own"] for r in ec.layers[0].rows.values()) if st and st.active else 0)
+        if need and free + freed < need + 512 * 2**20:
             return {**self.expert_offload_status(), "refused": True,
-                    "why": f"needs {need >> 20} MiB, {(free + ec.bank_bytes(ec.active)) >> 20} MiB available"}
+                    "why": f"needs {need >> 20} MiB, {(free + freed) >> 20} MiB available"}
         r = ec.set_profile(profile)
         return {**self.expert_offload_status(), "last": r}
 

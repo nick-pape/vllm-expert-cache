@@ -199,7 +199,7 @@ class ExpertCache:
         from vllm.device_allocator.cumem import CuMemAllocator
         import ctypes
         segs = {int(p): (int(d.handle[1]), int(d.handle[3])) for p, d in CuMemAllocator.get_instance().pointer_to_data.items()}
-        self.aliased = self.copied = 0
+        self.aliased = self.copied = self.tail_aliased = 0
         self.copied_info: list[dict] = []
         moe = [r for r in runners if type(getattr(r.routed_experts, "quant_method", None)).__name__ == "ModelOptNvFp4FusedMoE"
                and hasattr(r.routed_experts, "w13_weight") and r.routed_experts.w13_weight.shape[0] == N_EXPERTS]
@@ -224,6 +224,31 @@ class ExpertCache:
                 bank_size = _round(self.slots * row, self.gran)
                 assert not self.stage or bank_size == self.slots * row, "staging needs B % 32 == 0"
                 total = own + bank_size + (own if self.stage else 0)
+                p0 = old.data_ptr()
+                host = max((b for b in segs if b <= p0), default=None)
+                tail = (host is not None and host != p0 and p0 + own == host + segs[host][0])
+                if tail:
+                    # The tensor is the tail of a segment shared with another weight (13 layers'
+                    # w2_weight_scale after their shared expert): map the WHOLE segment just before
+                    # our rows, so they alias it and the bank still starts where the segment ends.
+                    # These rows stay on the GPU in every profile (the shared expert runs per token).
+                    off = p0 - host
+                    base = drv.reserve(off + total)
+                    h = ctypes.c_uint64.from_address(segs[host][1]).value
+                    drv.map(base, segs[host][0], h)
+                    drv.set_access(base, segs[host][0], self.dev)
+                    va = base + off
+                    alias = {"old_va": host, "slot": segs[host][1], "keep": old.data, "pinned_gpu": True}
+                    self.aliased += 1
+                    self.tail_aliased += 1
+                    new = tensor_at(va, (self.rows_total, *rest), old.dtype)
+                    lc.rows[kind] = {"va": va, "row": row, "own": own, "handle": h, "where": "gpu", "total": total,
+                                     "stage_va": va + own + bank_size if self.stage else None, "alias": alias}
+                    bank.add(kind, row, va + own)
+                    torch.cuda.synchronize()
+                    replace_parameter(layer, kind, torch.nn.Parameter(new, requires_grad=False))
+                    del old
+                    continue
                 va = drv.reserve(total)
                 seg = segs.get(old.data_ptr())
                 if seg is not None and seg[0] == own:
@@ -300,7 +325,7 @@ class ExpertCache:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         free, _ = torch.cuda.mem_get_info(self.dev)
-        out = {"dummy_map_s": round(time.time() - t1, 2), "layers": len(self.layers), "slots": self.slots, "aliased": self.aliased, "copied": self.copied, "bank_gib": round(self.bank_bytes() / 2**30, 2),
+        out = {"dummy_map_s": round(time.time() - t1, 2), "layers": len(self.layers), "slots": self.slots, "aliased": self.aliased, "copied": self.copied, "tail_aliased": self.tail_aliased, "bank_gib": round(self.bank_bytes() / 2**30, 2),
                "s": round(time.time() - t0, 1), "free_mib": free >> 20}
         log.warning("expert cache layout built: %s", out)
         for ci in self.copied_info[:3]:
@@ -340,6 +365,8 @@ class ExpertCache:
         torch.cuda.synchronize()
         for lc in self.layers:
             for r in lc.rows.values():
+                if r["alias"] and r["alias"].get("pinned_gpu"):
+                    continue                     # shares its segment with the shared expert
                 new = create_host(r["own"]) if where == "host" else drv.create(r["own"], self.dev)
                 stage = drv.reserve(r["own"])
                 drv.map(stage, r["own"], new)
@@ -858,8 +885,13 @@ class Stager:
             return
         drv = _drv()
         torch.cuda.synchronize()
-        for p in self._pages():
-            drv.unmap(p, self.ec.gran)
+        if on:                                   # dummy pages out
+            for p in self._pages():
+                drv.unmap(p, self.ec.gran)
+        else:                                    # whole-buffer mappings out
+            for lc in self.ec.layers:
+                for r in lc.rows.values():
+                    drv.unmap(r["stage_va"], r["own"])
         if on:
             kinds = list(self.ec.layers[0].rows)
             self.bufs = [{k: drv.create(self.ec.layers[0].rows[k]["own"], self.ec.dev) for k in kinds} for _ in range(2)]
