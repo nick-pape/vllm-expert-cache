@@ -67,11 +67,18 @@ per MoE layer, per expert tensor (w13, w2, both block scales):
 created straight in host RAM while the model loads and vLLM starts in cache mode (measured on a 16 GB
 emulation: 96 t/s single stream). Walkthrough: [docs/ONBOARDING-RTX-5070-TI.md](docs/ONBOARDING-RTX-5070-TI.md).
 
+**Ampere / Ada (no FP4)**: INT4 W4A16 checkpoints on vLLM's **Marlin** MoE kernel are supported too
+([docs/MARLIN.md](docs/MARLIN.md)): the model loads on the GPU, its experts move to host rows at
+build, and the bank takes what a ring-fence (`PAPE_GPU_KEEP_FREE_MIB`) leaves. Measured on an
+RTX 3090 (PCIe Gen3 x8, driving a desktop): 262k context at ~130 t/s, 512k at ~105-112 t/s, 96-99%
+hits. Walkthrough: [docs/ONBOARDING-RTX-3090.md](docs/ONBOARDING-RTX-3090.md).
+
 Requirements (as tested): vLLM `0.1.dev26393` (image
 `vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286`),
-a ModelOpt **NVFP4** MoE model on the **FlashInfer CUTLASS** MoE backend, one GPU,
-`--enable-sleep-mode` (for the VMM allocator) and `VLLM_SERVER_DEV_MODE=1` (for `/pause`,
-`/resume` and `/collective_rpc`; keep the port private).
+one GPU, and either a ModelOpt **NVFP4** MoE model on the **FlashInfer CUTLASS** MoE backend
+(`--enable-sleep-mode` for the VMM allocator) or a compressed-tensors **WNA16** (symmetric INT4)
+MoE model on **Marlin**; plus `VLLM_SERVER_DEV_MODE=1` (for `/pause`, `/resume` and
+`/collective_rpc`; keep the port private).
 
 Put this directory on the vLLM container's `PYTHONPATH` (the `.dist-info` registers the plugin),
 e.g. as a data-only image (`Dockerfile`, `FROM scratch`) mounted as an image volume at `/ext`:
@@ -143,6 +150,9 @@ machine and pins the fastest before graph capture (`PAPE_EXPERT_CACHE_AUTO_TACTI
 `w13/w2_weight_scale_2` in place: undone after the rebuild), `MoERunner._forward_impl` called
 from the `moe_forward` custom op, `Worker.load_model` / `execute_model`, worker extension
 classes, and FlashInfer taking the expert count from the weight tensor's first dimension.
+Marlin path: `CompressedTensorsWNA16MoEMethod._setup_kernel`, the `w13/w2_weight` aliases of the
+packed tensors, and `fused_marlin_moe` sizing its alignment by `layer.global_num_experts`
+(raised to the row count, or bank rows would be dropped).
 
 ## Known limits
 
