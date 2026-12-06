@@ -43,14 +43,24 @@ differences matter for the cache:
   with `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.current --format=csv` under
   load (idle cards report a lower link generation).
 
+## Priorities for this setup
+
+1. **Single-stream speed**: one person chatting / one agent at a time. Concurrency, context
+   length and prefill speed come second.
+2. **Low system RAM**: keep what has to live in host RAM small.
+
+Everything below is tuned for that; the [tradeoffs](#tradeoffs) section shows what to turn if your
+priorities differ.
+
 ## Host requirements
 
 | | |
 |---|---|
-| RAM | **64 GB minimum, 96 GB comfortable**: 16.7 GiB pinned experts + Qwen4's n-gram (Engram/PLE) table (~32 GB of shared memory) + OS. With less RAM, run the n-gram table from disk (`--engram-config '{"disk_offload": true}'`, measured −10% to −16% decode). |
+| RAM | **~32 GB workable, 48 GB comfortable**: 16.7 GiB of pinned experts + the vLLM process (~3 GB) + OS. Qwen4's n-gram (Engram/PLE) table (~32 GB) is read from **disk** in this config (it would otherwise sit in RAM). Pinned memory can't be swapped: don't size RAM below ~24 GB. |
+| disk | the model (~42.5 GB) on an NVMe SSD; the n-gram table is read from it at run time |
 | Docker | `--ipc=host` (shared memory) and `memlock` unlimited (pinned memory) |
 | CPU | not on the hot path (no CPU expert compute), any recent desktop CPU |
-| display | if the card also drives a monitor, budget 0.3-1 GB for it below |
+| display | if the card also drives a monitor, subtract 0.3-1 GB from the GPU budget below |
 
 ## GPU memory budget
 
@@ -60,71 +70,84 @@ docs/EXPERIMENTS.md §1 and §8):
 | | GiB |
 |---|---|
 | non-expert weights (attention, shared experts, embeddings) + MTP draft head | 7.4 |
-| KV cache, NVFP4: 64k / 128k / 262k tokens | 0.85 / 1.3 / 2.1 |
-| CUDA graphs, activations, FlashInfer workspace (`--max-num-batched-tokens 1024`) | ~1.5 |
+| KV cache, NVFP4: 32k / 64k / 128k / 262k tokens | 0.65 / 0.85 / 1.3 / 2.1 |
+| CUDA graphs, activations, FlashInfer workspace (1-2 sequences, 512-token chunks) | ~1.0-1.2 |
 | prefill staging buffers (optional) | 0.84 |
 | **expert bank** (40 layers x 1.6875 MiB per slot) | 2.1 per 32 slots |
 
-With ~15.5 GiB usable (no display):
-
-| context | staging | bank left | slots/layer | simulated hit rate* |
-|---|---|---|---|---|
-| 128k | off | ~5.3 GiB | **64** (4.2 GiB, keep ~1 GiB spare) | ~83% |
-| 128k | on | ~4.4 GiB | 64 is tight; 56 safer | ~80% |
-| 64k | off | ~5.7 GiB | 80 | ~87% |
-| 262k | off | ~4.5 GiB | 56-64 | ~80-83% |
-| 128k, MTP off (−1.8 GiB) | off | ~7.1 GiB | 96 | ~91% |
-
-\* ClassLRU on our 57k-step household trace (docs/EXPERIMENTS.md §5); live runs land ~5 points
-lower today (issue #2).
-
-**MTP vs bank** is the main trade on this card: the MTP draft head (~1.8 GiB with its BF16
-experts) is worth ~27 more bank slots. Start with MTP on; try off with a bigger bank if your load
-is mostly single-stream.
+With ~15.5 GiB usable, 64k context, staging off: ~6 GiB left -> **80 slots/layer (5.3 GiB)** with
+~0.7 GiB spare. ClassLRU hit rate at 80 slots on our trace: ~87% simulated, ~82% live today.
 
 ## Suggested config (after #9)
 
 ```bash
 docker run --gpus all --ipc=host --ulimit memlock=-1 \
   -e VLLM_SERVER_DEV_MODE=1 -e PYTHONPATH=/ext \
-  -e PAPE_EXPERT_CACHE_SLOTS=64 \
-  -e PAPE_EXPERT_CACHE_ACTIVE=64 \
+  -e PAPE_EXPERT_CACHE_SLOTS=96 \
+  -e PAPE_EXPERT_CACHE_ACTIVE=80 \
   -e PAPE_EXPERT_CACHE_POLICY=classlru -e PAPE_EXPERT_CACHE_BUDGET=2 \
   -e PAPE_EXPERT_CACHE_STAGE=0 \
   -e PAPE_EXPERT_CACHE_BOOT_PROFILE=cache \
   -v /path/to/vllm-expert-cache:/ext:ro -v /path/to/models:/models:ro \
   vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286 \
   /models/Qwen4-35B-A3B-NVFP4 --served-model-name qwen4 \
-  --max-model-len 131072 --kv-cache-dtype nvfp4 --kv-cache-memory=1400000000 \
+  --max-model-len 65536 --kv-cache-dtype nvfp4 --kv-cache-memory=920000000 \
+  --engram-config '{"disk_offload": true}' \
   --cpu-offload-gb 20 --cpu-offload-params experts \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1,"index_share_for_mtp_iteration":true}' \
-  --max-num-seqs 4 --max-num-batched-tokens 1024 \
-  --compilation-config '{"cudagraph_capture_sizes":[1,2,3,4,6,8]}' \
+  --max-num-seqs 2 --max-num-batched-tokens 512 \
+  --compilation-config '{"cudagraph_capture_sizes":[1,2,3,4]}' \
   --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4 \
   --enable-sleep-mode --worker-extension-cls pape_vllm_ext.extension.PapeExtension
 ```
 
 Why each choice:
 
-- `--cpu-offload-params experts` loads the experts straight into pinned host RAM, so the load
-  never needs 23.6 GiB on the GPU; #9 makes the extension adopt them into its layout
-  (`PAPE_EXPERT_CACHE_BOOT_PROFILE=cache` = start in cache mode, no `full` profile on this card).
-- `SLOTS=64` (320 kernel rows) also stays close to the row count where FlashInfer still picks the
-  fast tactic for host-resident weights (fast at 288, slow at 352, issue #1). Measure 32 vs 64.
-- `--max-num-seqs 4`, `--max-num-batched-tokens 1024`, capture sizes up to 8 (= 4 sequences x
-  (1 + 1 MTP token)): smaller activation and graph memory than our 8-sequence setup. Capture
-  sizes must cover `max-num-seqs x (1 + MTP tokens)`, or steps fall back to eager at ~1/4 speed.
-- `--kv-cache-memory` explicit (bytes) instead of `--gpu-memory-utilization`: the bank is
+- **`--cpu-offload-params experts`** loads the experts straight into pinned host RAM, so the load
+  never needs 23.6 GiB on the GPU; #9 makes the extension adopt them into its layout (and drop
+  vLLM's copy, so host RAM holds them once). `PAPE_EXPERT_CACHE_BOOT_PROFILE=cache` starts in
+  cache mode; there is no `full` profile on this card.
+- **Bank 80 slots** (`SLOTS=96` reserved so it can grow live with `ec_resize`): the biggest bank
+  that fits with ~0.7 GiB spare. Bank size is the main single-stream lever (our static test:
+  32 -> 64 -> 96 slots took one stream from 56 -> 71 -> 114 t/s).
+- **MTP on**: MTP is the other big single-stream lever. It costs ~1.8 GiB (~27 slots) and makes
+  each step touch ~1.7x the experts, but drafts a token per step. Measure both ways (tradeoffs).
+- **64k context, 2 sequences, 512-token chunks, graphs up to 4 tokens** (= 2 sequences x (1 + 1
+  MTP token)): the smallest KV, activations and graph memory that still leave room for a second
+  request; every GiB saved here is ~15 more bank slots. Capture sizes must cover
+  `max-num-seqs x (1 + MTP tokens)`, or steps fall back to eager at ~1/4 speed.
+- **n-gram table on disk** (`--engram-config '{"disk_offload": true}'`): saves ~32 GB of RAM; we
+  measured −10% to −16% decode for it. The OS page cache keeps the hot rows in free RAM anyway.
+- **Staging off**: prefill isn't the priority, and the 0.84 GiB buys ~13 bank slots.
+- **`--kv-cache-memory`** explicit (bytes) instead of `--gpu-memory-utilization`: the bank is
   allocated after vLLM's own sizing, so leave it the room.
-- Staging off by default (it costs 0.84 GiB = ~13 slots); turn it on if long prompts matter
-  more than decode (prefill ~3x faster in our runs).
-- Use the FlashInfer CUTLASS MoE backend (the default here). Reports for sm_120 describe garbage
+- **FlashInfer CUTLASS MoE backend** (the default here). Reports for sm_120 describe garbage
   output from other NVFP4 MoE backends.
+
+## Tradeoffs
+
+The sliders, roughly in order of impact. "Slots" = bank slots per layer (32 slots = 2.1 GiB).
+
+| slider | this config | turn it to | you gain | you pay |
+|---|---|---|---|---|
+| **MTP** (`--speculative-config`) | on | off | ~1.8 GiB -> ~27 more slots (80 -> ~107), fewer experts per step (no draft verification) | the drafted token per step; MTP gave the bigger single-stream win on our card, but with a smaller bank it's worth measuring |
+| **n-gram table** (`--engram-config`) | on disk | in RAM (drop the flag) | +10-16% decode | ~32 GB more system RAM |
+| **context** (`--max-model-len`, `--kv-cache-memory`) | 64k | 128k / 262k | longer conversations | 0.45 / 1.25 GiB -> ~7 / ~19 fewer slots (1 GiB of KV ~ 150k tokens) |
+| **concurrency** (`--max-num-seqs`, capture sizes) | 2 | 4 (sizes `[1,2,3,4,6,8]`) | more requests at once (decode scales with batching) | ~0.3-0.5 GiB more activations/graphs; misses grow with the union of experts per step |
+| **prefill staging** (`PAPE_EXPERT_CACHE_STAGE`) | off | on | ~3x faster long-prompt prefill | 0.84 GiB -> ~13 fewer slots |
+| **chunk size** (`--max-num-batched-tokens`) | 512 | 1024-2048 | faster prefill | more activation memory (2048 adds a fixed 512 MiB scratch) |
+| **bank vs kernel tactic** (`SLOTS`) | 96 rows reserved (352 kernel rows) | 32 (288 rows) | FlashInfer keeps its fast host-read tactic (issue #1) | a much smaller bank; only worth it until #1 is fixed, if misses dominate |
+| **promotion budget** (`PAPE_EXPERT_CACHE_BUDGET`) | 2 | 1 | fewer PCIe copies | ~1 point of hit rate |
+| **PCIe slot** | — | a CPU-attached Gen5 x16 slot | ~2x faster misses | — |
+
+How to measure a change: run your normal load for a few minutes and read `expert_offload_status`
+(hit rate, engine ms/step), or record a trace (`ec_trace`) and replay it through
+`tools/cache_sim.py --slots 64,80,96,107` to see what each bank size would give.
 
 ## First boot checklist
 
 1. `curl localhost:8000/health`, then `POST /collective_rpc {"method":"expert_offload_status"}`:
-   profile `cache`, `bank_slots` 64.
+   profile `cache`, `bank_slots` 80.
 2. Ask a few fixed questions and compare with known answers (greedy outputs differ run to run
    with MTP + batching; check correctness, not identical text).
 3. `nvidia-smi`: used memory should leave ~1 GiB spare. If not, lower `PAPE_EXPERT_CACHE_ACTIVE`
@@ -135,14 +158,14 @@ Why each choice:
 
 ## Expected performance (estimates)
 
-From our 80-slot measurements (121 t/s single stream, 280 at 4 streams, ~100 t/s mixed
-sessions, Gen4 link), scaled for ~85% compute, a 64-slot bank and the link:
+From our measurements at 80 slots (121 t/s single stream, ~100 t/s mixed sessions, Gen4 link),
+scaled for ~85% compute and the n-gram table on disk (−10-16%):
 
 | | Gen4 x16 slot | Gen5 x16 slot |
 |---|---|---|
-| single stream | ~85-105 t/s | ~100-125 t/s |
-| 4 streams total | ~200-240 t/s | ~240-290 t/s |
-| prefill (staging on) | ~3k t/s | ~4-5k t/s |
+| single stream | ~85-100 t/s | ~100-120 t/s |
+| single stream, n-gram table in RAM | ~95-115 t/s | ~110-135 t/s |
+| prefill (staging off / on) | ~1.2-1.5k / ~3k t/s | ~2-2.5k / ~4-5k t/s |
 
 These are guesses until someone measures; please open an issue with real numbers.
 
