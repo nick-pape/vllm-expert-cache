@@ -33,6 +33,8 @@ SMALL = ("w13_weight_scale_2", "w2_weight_scale_2", "w13_input_scale", "w2_input
 # GPU memory in use (all processes) when the worker started loading the model: what the rest of
 # the machine (desktop, other apps, this process's CUDA context) held before vLLM's own weights.
 # Set by the plugin; PAPE_GPU_BUDGET_MIB caps vLLM's own use relative to it (docs/MARLIN.md).
+# Our CUDA context already exists when it is taken (~900 MiB under WSL2), so the budget doesn't
+# count it: to ring-fence a card that also drives a desktop, use PAPE_GPU_KEEP_FREE_MIB instead.
 BASELINE: dict[str, int] = {}
 
 

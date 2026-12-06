@@ -35,7 +35,9 @@ def register() -> None:
         from pape_vllm_ext.expert_cache import BASELINE, BORN, ExpertCache
         try:
             # GPU memory held before vLLM's weights (desktop, other apps, our CUDA context): the
-            # reference for PAPE_GPU_BUDGET_MIB (vLLM's own use = in use now - this).
+            # reference for PAPE_GPU_BUDGET_MIB (vLLM's own use = in use now - this). Since our CUDA
+            # context already exists here (~900 MiB under WSL2), the budget doesn't count it; to
+            # ring-fence a card that drives a desktop, PAPE_GPU_KEEP_FREE_MIB (device-wide) is simpler.
             import torch
             free, total = torch.cuda.mem_get_info()
             BASELINE["used"] = total - free
@@ -133,4 +135,7 @@ def _patch_offloader(slots: int) -> None:
 
     offload._pape = True
     UVAOffloader._maybe_offload_to_cpu = offload
-    log.warning("pape plugin: NVFP4 experts will be created in host rows when the UVA offloader runs")
+    # Installed unconditionally, but it only acts when vLLM's offloader runs (--cpu-offload-params
+    # experts) on NVFP4 experts; Marlin WNA16 experts move to host rows at build() instead.
+    log.warning("pape plugin: UVA offloader hook installed (NVFP4 experts go straight to host rows "
+                "if --cpu-offload-params experts is set; otherwise it does nothing)")

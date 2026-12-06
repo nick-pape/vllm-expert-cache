@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B W4A16 (AutoRound) on an RTX 3090 in cache mode: experts in host RAM, a bank of
-# hot experts sized to a GPU budget, large KV. docs/MARLIN.md. UNTESTED DRAFT.
+# hot experts sized to what the ring-fence leaves, large KV. docs/MARLIN.md,
+# docs/ONBOARDING-RTX-3090.md (measured 2026-12-06).
 #
-#   CTX=262144 KVMEM=4100000000 ./tools/launch_3090_marlin.sh           # 262k, MTP on
-#   CTX=524288 KVMEM=8200000000 ./tools/launch_3090_marlin.sh           # 512k, MTP on
-#   MTP=0 CTX=524288 KVMEM=6500000000 ./tools/launch_3090_marlin.sh     # 512k, MTP off
+#   ./tools/launch_3090_marlin.sh                                       # 262k, MTP on (recommended)
+#   MTP=0 CTX=262144 KVMEM=3300000000 ./tools/launch_3090_marlin.sh     # 262k, MTP off
+#   CTX=524288 KVMEM=7300000000 ./tools/launch_3090_marlin.sh           # 512k, MTP on
+#   MTP=0 CTX=524288 KVMEM=6600000000 ./tools/launch_3090_marlin.sh     # 512k, MTP off
 #
-# KV per token (FP8): ~15.6 KB with MTP, ~12.1 KB without (measured: 1.86 GiB -> 127,730 tokens;
-# 3.07 GiB -> 266,240 tokens). KVMEM must cover CTX or vLLM refuses to start.
+# KVMEM values above are the tested ones (with SEQS=2): KV pools of 306,450 / 271,641 / 567,650 /
+# 574,315 tokens. FP8 KV per token is ~13-14 KB with MTP, ~12 KB without (plus a fixed per-sequence
+# DeltaNet state). KVMEM must cover CTX or vLLM refuses to start, and names the max length it fits.
 #
 # Paths (Docker Desktop on Windows, run from Git Bash): the model is in the named volume
-# qwen4-models; EXT is this repo; MTP_PATCH is the AutoRound repo's vllm-patch/mtp.py.
+# qwen4-models; EXT is this repo. MTP_PATCH (needed with MTP=1) is a host copy of the AutoRound
+# repo's vllm-patch/mtp.py: the MTP draft's embedding and lm_head on the meta device, or the draft
+# allocates a second 1.9 GiB copy before vLLM swaps in the target's.
 set -eu
 EXT=${EXT:-$(cd "$(dirname "$0")/.." && pwd -W 2>/dev/null || pwd)}
-MTP_PATCH=${MTP_PATCH:-C:/Users/nickp/AppData/Local/Temp/claude/s/776167322655/scratchpad/run/mtp.py}
+MTP_PATCH=${MTP_PATCH:-}
 CTX=${CTX:-262144}
-KVMEM=${KVMEM:-4100000000}
+KVMEM=${KVMEM:-4200000000}
 MTP=${MTP:-1}
 SEQS=${SEQS:-2}
 BATCH=${BATCH:-2048}
@@ -24,10 +29,13 @@ PORT=${PORT:-8017}
 IMAGE=vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
 
 SPEC=()
+PATCH_MOUNT=()
 CAPTURE='[1,2]'
 if [ "$MTP" = 1 ]; then
   SPEC=(--speculative-config '{"method":"mtp","num_speculative_tokens":1,"index_share_for_mtp_iteration":true}')
   CAPTURE='[1,2,3,4]'                     # must cover SEQS x (1 + MTP tokens)
+  [ -n "$MTP_PATCH" ] || { echo "set MTP_PATCH to the AutoRound repo's vllm-patch/mtp.py (host path)" >&2; exit 1; }
+  PATCH_MOUNT=(-v "$MTP_PATCH":/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/mtp.py:ro)
 fi
 
 docker rm -f qwen4 >/dev/null 2>&1 || true
@@ -44,7 +52,7 @@ MSYS_NO_PATHCONV=1 docker run -d --name qwen4 --gpus all --ipc=host --ulimit mem
   -e PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB=768 \
   -e PAPE_EXPERT_CACHE_POLICY=classlru -e PAPE_EXPERT_CACHE_BUDGET=2 \
   -v "$EXT":/ext:ro \
-  -v "$MTP_PATCH":/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/mtp.py:ro \
+  ${PATCH_MOUNT[@]+"${PATCH_MOUNT[@]}"} \
   -v qwen4-models:/models:ro \
   -v vllm-cache:/root/.cache \
   "$IMAGE" \
@@ -63,7 +71,7 @@ cat <<EOF
 starting on :$PORT. Check, in order:
   docker logs qwen4 2>&1 | grep -E 'pape|expert cache'
     'GPU baseline before load', 'layout built: {... backend: marlin_wna16, host_build: True, layers: 40 ...}'
-  after the first request: 'bank backed (first step): {... slots: N ...}' and the 'GPU budget' line
+  after the first request: 'bank backed (first step): {... slots: N, free_mib: ~1500+ ...}'
   status: curl -s localhost:$PORT/collective_rpc -H 'Content-Type: application/json' \\
             -d '{"method":"expert_offload_status"}'
 EOF
