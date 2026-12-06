@@ -124,6 +124,65 @@ Why each choice:
 - **FlashInfer CUTLASS MoE backend** (the default here). Reports for sm_120 describe garbage
   output from other NVFP4 MoE backends.
 
+## How to: change the suggested config
+
+Each recipe starts from the suggested config above and lists the changes in order of payoff.
+GPU memory is one budget: anything that takes GPU memory (context, staging, concurrency) comes
+out of the expert bank, and 32 bank slots = 2.1 GiB. After a change, check `nvidia-smi` leaves
+~0.5-1 GiB spare, and lower `PAPE_EXPERT_CACHE_ACTIVE` (or `ec_resize` live) if it doesn't.
+
+### Lower system RAM
+
+1. **n-gram table on disk** (already in the suggested config): `--engram-config '{"disk_offload": true}'`.
+   Saves ~32 GB; costs 10-16% decode. Put the model on a fast NVMe SSD.
+2. **Don't hold the experts twice**: with #9 the extension adopts vLLM's offloaded experts and
+   drops vLLM's copy. Without that, host RAM holds 2 x 16.7 GiB.
+3. **Fewer sequences**: `--max-num-seqs 1` trims the vLLM process a little (small, ~hundreds of MB).
+4. Floor today: the 16.7 GiB of experts stay pinned in RAM even when cached on the GPU. Issue
+   #5 (host RAM holds only experts *not* in the bank) would cut that by the bank's size (~5 GiB
+   at 80 slots).
+5. Don't size RAM below ~24 GB: pinned memory can't be swapped, and the OS needs room.
+
+### Increase single-stream speed (tokens/s for one request)
+
+1. **Bigger expert bank** (the main lever): free GPU memory elsewhere and raise
+   `PAPE_EXPERT_CACHE_ACTIVE` (and `PAPE_EXPERT_CACHE_SLOTS` if you go past 96):
+   - shorter context: 64k -> 32k frees ~0.2 GiB (~3 slots);
+   - `--max-num-seqs 1` with `cudagraph_capture_sizes [1,2]`: ~0.2-0.3 GiB (~4 slots);
+   - no display on the card: 0.3-1 GB (~5-15 slots).
+2. **MTP on vs off**: on (default) drafts a token per step; off frees ~1.8 GiB = ~27 more slots
+   (80 -> ~107) and each step touches fewer experts. Measure both on your load; on our card MTP
+   was the bigger win, but our bank was larger.
+3. **n-gram table in RAM** (drop `--engram-config`): +10-16%, costs ~32 GB RAM.
+4. **Faster PCIe**: a CPU-attached Gen5 x16 slot roughly doubles the speed of every cache miss.
+5. **Keep the hit rate up**: `PAPE_EXPERT_CACHE_BUDGET=2` (1 costs ~1 point); ClassLRU policy.
+6. Watch issue #1: with fewer kernel rows (`SLOTS=32`, 288 rows) FlashInfer keeps a faster tactic
+   for misses, but the bank is then tiny. Only worth it if your hit rate is low.
+
+### Increase context length
+
+KV cache (NVFP4) costs ~6.8 MiB per 1k tokens (+~0.4 GiB fixed): 1 GiB ~ 150k tokens.
+
+1. Raise `--max-model-len` and `--kv-cache-memory` together (bytes; e.g. 128k ~ 1.4e9,
+   262k ~ 2.3e9), and lower `PAPE_EXPERT_CACHE_ACTIVE` by the same amount: 128k costs ~7 slots,
+   262k ~19 slots.
+2. Turning **MTP off** pays for ~260k more tokens of KV with no bank loss.
+3. Fewer sequences don't shrink the KV pool (it's shared), but `--max-num-seqs 1` lets one request
+   use all of it.
+4. Qwen4 is natively 1M-context; past ~262k the bank gets small enough that decode drops
+   noticeably. Measure.
+
+### Increase prefill speed (long prompts)
+
+1. **Staging on**: `PAPE_EXPERT_CACHE_STAGE=1` (`PAPE_EXPERT_CACHE_STAGE_MIN=512`): ~3x faster
+   prefill (1.2k -> 3.7k t/s on our card); costs 0.84 GiB (~13 slots).
+2. **Bigger chunks**: `--max-num-batched-tokens 1024` or `2048` (fewer, larger steps; 2048 adds a
+   fixed 512 MiB scratch): another ~13 slots at 2048.
+3. **Bigger bank**: cached experts skip PCIe during prefill too.
+4. **Faster PCIe**: Gen5 x16 roughly doubles staging copies and misses.
+5. **Prefix caching** (on by default): repeated system prompts and conversation history are
+   not re-read at all, which matters more than raw prefill speed for chat and agents.
+
 ## Tradeoffs
 
 The sliders, roughly in order of impact. "Slots" = bank slots per layer (32 slots = 2.1 GiB).
