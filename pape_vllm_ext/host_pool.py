@@ -87,15 +87,13 @@ class HostPool:
             uncached = [e for e in range(N_EXPERTS) if ph[e] < N_EXPERTS]
             cached = sorted((e for e in range(N_EXPERTS) if ph[e] >= N_EXPERTS),
                             key=lambda e: -float(eng.pol.crf[l, e]))
-            if len(uncached) > H - self.reserve:
-                raise RuntimeError(f"layer {l}: {len(uncached)} uncached experts don't fit {H} rows "
-                                   f"(reserve {self.reserve}); the bank isn't full yet")
-            keep = uncached + cached[:max(0, H - self.reserve - len(uncached))]
-            owner = keep + [-1] * (H - len(keep))
+            Hl = min(N_EXPERTS, max(H, len(uncached) + self.reserve))   # a layer whose bank isn't full gets a few more
+            keep = uncached + cached[:max(0, Hl - self.reserve - len(uncached))]
+            owner = keep + [-1] * (Hl - len(keep))
             # big rows: new compact allocation, copy, swap the mapping
             al = {}
             for kind, r in lc.rows.items():
-                size = _round(H * r["row"], gran)
+                size = _round(Hl * r["row"], gran)
                 new = create_host(size)
                 tmp = drv.reserve(size)
                 drv.map(tmp, size, new)
@@ -123,7 +121,7 @@ class HostPool:
             self.small_orig.append(so)
             self.allocs.append(al)
             self.host_owner.append(owner)
-            self.host_free.append([j for j in range(len(keep), H)])
+            self.host_free.append([j for j in range(len(keep), Hl)])
             hof = [-1] * N_EXPERTS
             for j, e in enumerate(keep):
                 hof[e] = j
@@ -133,7 +131,8 @@ class HostPool:
         eng._upload_map()
         torch.cuda.synchronize()
         self.active = True
-        out = {"rows": H, "host_gib": round(self.bytes() / 2**30, 2), "s": round(time.time() - t0, 2)}
+        out = {"rows": H, "rows_max": max(len(o) for o in self.host_owner), "host_gib": round(self.bytes() / 2**30, 2),
+               "s": round(time.time() - t0, 2)}
         log.warning("expert cache: host pool active: %s", out)
         return out
 
