@@ -91,7 +91,9 @@ def run(trace, slots_list, budget, prefill_tok, lag=1, only=None):
                     u = [int(e) for e in used[l]]
                     vis = pols[l].res
                     if lag > 1:
-                        old = hist[l][-(lag - 1)] if len(hist[l]) >= lag - 1 else set()
+                        # res after step t-1 already holds what step t-1 decided (usable at t
+                        # with lag 1); with lag N only decisions up to step t-N count
+                        old = hist[l][-lag] if len(hist[l]) >= lag else set()
                         vis = vis & old            # promoted too recently = not yet usable
                     h = sum(1 for e in u if e in vis)
                     if is_dec:
