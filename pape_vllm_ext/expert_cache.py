@@ -441,7 +441,16 @@ class ExpertCache:
             return {"refused": True, "why": f"growing to {n} slots needs {need >> 20} MiB (+256), {free >> 20} MiB free",
                     "from": self.active, "to": self.active}
         if self.engine is not None:
-            return self.engine.resize(n)
+            r = self.engine.resize(n)
+            if r.get("refused") and self.pool is not None and self.pool.active and n < self.active:
+                # #5: a smaller bank needs more host rows: grow the pool (re-compact), then retry
+                want = min(N_EXPERTS, N_EXPERTS - n + self.pool.reserve)
+                g = self.set_host_rows(want)
+                if g.get("refused"):
+                    return {**r, "pool_grow": g}
+                r = self.engine.resize(n)
+                r["pool_grown_to"] = self.host_rows
+            return r
         t = time.time()
         for l, owners in enumerate(self.slot_owner):
             for slot in range(n, self.slots):
