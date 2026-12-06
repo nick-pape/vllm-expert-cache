@@ -1237,6 +1237,7 @@ class Engine:
                 if self.slot_of[l][e] < 0:
                     self.pol.res[l, e] = False
             self.waiting[l] = []
+        self._upload_map()                       # what was just published must reach the device map
         torch.cuda.synchronize()
 
     def resize(self, n_new: int) -> dict:
