@@ -19,7 +19,7 @@ KVMEM=${KVMEM:-4100000000}
 MTP=${MTP:-1}
 SEQS=${SEQS:-2}
 BATCH=${BATCH:-2048}
-BUDGET_MIB=${BUDGET_MIB:-22528}           # vLLM's own GPU use; ~2 GiB left for Windows
+KEEP_FREE_MIB=${KEEP_FREE_MIB:-1536}      # left free on the card after the bank: with the ~0.5 GiB desktop, ~2 GiB for Windows
 PORT=${PORT:-8017}
 IMAGE=vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
 
@@ -40,7 +40,7 @@ MSYS_NO_PATHCONV=1 docker run -d --name qwen4 --gpus all --ipc=host --ulimit mem
   -e PAPE_EXPERT_CACHE_SLOTS=256 \
   -e PAPE_EXPERT_CACHE_ACTIVE=256 \
   -e PAPE_EXPERT_CACHE_BOOT_PROFILE=cache \
-  -e PAPE_GPU_BUDGET_MIB="$BUDGET_MIB" \
+  -e PAPE_GPU_KEEP_FREE_MIB="$KEEP_FREE_MIB" \
   -e PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB=768 \
   -e PAPE_EXPERT_CACHE_POLICY=classlru -e PAPE_EXPERT_CACHE_BUDGET=2 \
   -v "$EXT":/ext:ro \

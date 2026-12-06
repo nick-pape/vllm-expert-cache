@@ -673,7 +673,11 @@ class ExpertCache:
         torch.cuda.empty_cache()
         free0, _ = torch.cuda.mem_get_info(self.dev)
         reserve = int(os.environ.get("PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB", "768")) * 2**20
-        budget = free0 - reserve
+        # PAPE_GPU_KEEP_FREE_MIB: device memory to leave free after the bank (a ring-fence for a
+        # card that also drives a desktop). Device-wide, so it covers our own CUDA context too,
+        # which PAPE_GPU_BUDGET_MIB's baseline doesn't. Prefill peaks dip ~150 MiB below it.
+        keep_free = int(os.environ.get("PAPE_GPU_KEEP_FREE_MIB", "0")) * 2**20
+        budget = free0 - max(reserve, keep_free)
         cap = gpu_budget_room(self.dev, free0, reserve)
         if cap is not None:
             budget = min(budget, cap)
