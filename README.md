@@ -96,6 +96,7 @@ environment:
   # PAPE_EXPERT_CACHE_STAGE_ROWS: "256"  # rows per staging buffer, or auto (= experts the bank can't hold)
   # PAPE_EXPERT_CACHE_STAGE_BUFS: "2"    # 1 halves staging memory (no copy/compute overlap)
   # PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB: "768"  # small GPUs: free memory the boot bank leaves for prefill
+  # PAPE_EXPERT_CACHE_HOST_ROWS: "256"   # host rows per layer; < 256 = host pool (RAM only for uncached experts)
 volumes:
   - type: image
     source: <registry>/pape-vllm-ext:<immutable tag>
@@ -142,6 +143,17 @@ machine and pins the fastest before graph capture (`PAPE_EXPERT_CACHE_AUTO_TACTI
 `PAPE_EXPERT_CACHE_TACTICS` pins a table by hand). Normal boots don't pin: a host-friendly table cost
 15-18% at 4 streams with the experts on the GPU.
 
+**Host pool: RAM only for the experts that don't fit** (`PAPE_EXPERT_CACHE_HOST_ROWS=H`, default 256 =
+off). Once the bank has filled, each layer's host rows are compacted into H rows: uncached experts,
+plus bank residents while there's room. A promotion drops its host copy when free rows run short;
+evicting an expert without one copies it back (D2H, on PCIe's otherwise idle direction) and
+publishes the host row when the copy lands. Minimum H = 256 - bank + 6. Measured (16 GB card, 72
+slots, seeded traffic): H=220 -> 14.5 GiB of expert RAM, no measurable cost; H=190 -> 12.6 GiB
+(−4.1 GiB), −0.6 points of hit rate, throughput unchanged. Shrinking the bank re-compacts the pool
+first (and the pool keeps that larger size until the next re-compaction: growing the bank back
+doesn't shrink it); profile switches return to 256 rows and the pool comes back once the new bank
+fills. `set_host_rows(n)` changes it live. The boot peak is unchanged.
+
 ## vLLM internals this depends on
 
 `CuMemAllocator.pointer_to_data` (one VMM allocation per segment, handle slot),
@@ -160,7 +172,9 @@ packed tensors, and `fused_marlin_moe` sizing its alignment by `layer.global_num
   (engine lag of 3-4 steps); the bank is per layer (a shared cross-layer bank blows up
   FlashInfer's workspace); with 352+ rows per layer FlashInfer picks a tactic that is ~20%
   slower for host-resident experts. Details and open items: [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
-- Host RAM holds every expert (16.7 GiB here) even while many are cached.
+- Host RAM holds every expert (16.7 GiB here) even while many are cached, unless the host pool is
+  on (below). The pool only supports experts created in host RAM at boot (small GPUs) so far; the
+  32 GB lease path (aliased rows) refuses it.
 
 ## License
 

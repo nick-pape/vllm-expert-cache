@@ -340,6 +340,10 @@ class ExpertCache:
         self.rows_total = N_EXPERTS + slots + (N_EXPERTS if self.stage else 0)
         self.stager = None
         self.backend = None                  # NvFp4Backend | MarlinWNA16Backend, set by build()
+        # #5: host rows per layer in cache mode (256 = every expert keeps its host row)
+        self.host_rows = int(os.environ.get("PAPE_EXPERT_CACHE_HOST_ROWS", str(N_EXPERTS)))
+        self.pool = None
+        self.pool_tried = False
         ExpertCache._instance = self
 
     # ---- build (after load_model, before KV / graph capture) --------------------------------
@@ -549,7 +553,21 @@ class ExpertCache:
             return {"refused": True, "why": f"growing to {n} slots needs {need >> 20} MiB (+256), {free >> 20} MiB free",
                     "from": self.active, "to": self.active}
         if self.engine is not None:
-            return self.engine.resize(n)
+            r = self.engine.resize(n)
+            if r.get("refused") and self.pool is not None and self.pool.active and n < self.active:
+                # #5: a smaller bank needs more host rows: grow the pool (re-compact), then retry
+                # re-compact leaving one free row per expert the shrink drops (+ the usual reserve)
+                base = self.pool.reserve
+                drop = self.active - n
+                want = min(N_EXPERTS, N_EXPERTS - n + base)
+                g = self.set_host_rows(want, reserve=drop + base)
+                if g.get("refused"):
+                    return {**r, "pool_grow": g}
+                r = self.engine.resize(n)
+                if self.pool is not None:
+                    self.pool.reserve = base
+                r["pool_grown_to"] = self.host_rows
+            return r
         t = time.time()
         for l, owners in enumerate(self.slot_owner):
             for slot in range(n, self.slots):
@@ -703,6 +721,9 @@ class ExpertCache:
         if profile not in ("full", "offloaded", "cache"):
             raise ValueError("profile must be full, offloaded or cache")
         self.boot_pending = False
+        if self.pool is not None and self.pool.active:
+            self.pool.deactivate()               # profile switches run on identity host rows
+            self.pool_tried = False              # re-compacted once the new bank fills
         self.clear()
         self.resize(0)
         if self.stager is not None:
@@ -735,6 +756,11 @@ class ExpertCache:
                 self._boot_now()
         if self.engine is not None:
             self.engine.on_step(ntok)
+            if self.host_rows < N_EXPERTS and not self.pool_tried and self.engine.stats["steps"] >= 200 \
+                    and int((self.engine.owner[:, :self.active] >= 0).sum()) >= self.active * len(self.layers):
+                self.pool_tried = True    # bank full: compact the host rows (#5)
+                with torch.inference_mode(False):
+                    self.set_host_rows(self.host_rows)
             return                       # the engine records the trace itself (it folds bank hits)
         if self.trace is None:
             return
@@ -744,6 +770,24 @@ class ExpertCache:
         ev = torch.cuda.Event()
         ev.record()
         self.pending.append((ev, buf, ntok))
+
+    def set_host_rows(self, n: int, reserve: int | None = None) -> dict:
+        """#5: host rows per layer. < 256 activates the host pool (needs the engine and a full
+        bank); 256 returns to one host row per expert."""
+        from pape_vllm_ext.host_pool import HostPool
+        n = int(n)
+        if n >= N_EXPERTS:
+            self.host_rows = N_EXPERTS
+            return self.pool.deactivate() if self.pool is not None else {"active": False}
+        if self.pool is not None and self.pool.active:
+            self.pool.deactivate()
+        self.host_rows = n
+        self.pool = HostPool(self, n, reserve if reserve is not None else int(os.environ.get("PAPE_EXPERT_CACHE_HOST_RESERVE", "6")))
+        try:
+            return self.pool.activate()
+        except Exception as e:
+            log.warning("expert cache: host pool not activated: %r", e)
+            return {"refused": True, "why": repr(e)}
 
     def _drain(self, block: bool) -> None:
         while self.pending and (block or self.pending[0][0].query()):
@@ -892,6 +936,48 @@ class ExpertCacheExtension:
             out[str(m)] = {"ms": {k: round(v, 4) for k, v in r.items()}, "best": min(r, key=r.get) if r else None}
         return out
 
+    def ec_bw(self, experts: str = "40,80", reps: str = "5") -> dict:
+        """#5 pre-bench: time batched copies of real expert rows the way the engine issues them
+        (one cuMemcpyBatchAsync on a side stream, every per-expert tensor row): host rows -> a GPU
+        scratch buffer (promotion direction) and GPU -> a pinned host scratch buffer (the eviction
+        copy an exclusive cache would need). Needs the experts in host rows."""
+        ec = self._ec()
+        if ec.rows_where != "host":
+            return {"error": "needs the experts in host rows (cache/offloaded)"}
+        lc = ec.layers[0]
+        per = [(r["va"], r["row"]) for r in lc.rows.values()]
+        out = {"bytes_per_expert": sum(rb for _, rb in per)}
+        side = torch.cuda.Stream()
+        for n in [int(x) for x in experts.split(",")]:
+            total = n * out["bytes_per_expert"]
+            gpu = torch.empty(total, dtype=torch.uint8, device="cuda")
+            host = torch.empty(total, dtype=torch.uint8, pin_memory=True)
+            res = {}
+            for name in ("h2d", "d2h"):
+                ms = []
+                for k in range(int(reps)):
+                    dsts, srcs, sizes = [], [], []
+                    off = 0
+                    for i in range(n):
+                        e = (i * 7 + k) % N_EXPERTS
+                        for va, rb in per:
+                            if name == "h2d":
+                                dsts.append(gpu.data_ptr() + off); srcs.append(va + e * rb)
+                            else:
+                                dsts.append(host.data_ptr() + off); srcs.append(gpu.data_ptr() + off)
+                            sizes.append(rb); off += rb
+                    a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    a.record(side)
+                    memcpy_batch(dsts, srcs, sizes, side.cuda_stream)
+                    b.record(side)
+                    b.synchronize()
+                    ms.append(a.elapsed_time(b))
+                ms.sort()
+                res[name] = {"ms_median": round(ms[len(ms) // 2], 3), "gb_s": round(total / (ms[len(ms) // 2] / 1000) / 1e9, 1)}
+            out[str(n)] = res
+            del gpu, host
+        return out
+
     def ec_check(self) -> dict:
         ec = self._ec()
         return ec.engine.check() if ec.engine else {"ok": True, "engine": None}
@@ -920,10 +1006,18 @@ class ExpertCacheExtension:
             ec.engine = None
         return ec.engine.status() if ec.engine else {"engine": None}
 
+    def set_host_rows(self, n: str) -> dict:
+        """#5: host expert rows per layer in cache mode (256 = all; 256 - bank + 6 = the minimum)."""
+        r = self._ec().set_host_rows(int(n))
+        return {**r, "pool": self._ec().pool.status() if self._ec().pool else None}
+
     def ec_cache_size(self, n: str) -> dict:
         """Cache mode at n slots/layer: stop the engine, resize, warm-start from the counters,
         restart the engine (a clean restart; resizing under a live engine is the next step)."""
         ec = self._ec()
+        if ec.pool is not None and ec.pool.active:
+            ec.pool.deactivate()                  # static placement works on identity host rows
+            ec.pool_tried = False
         t = time.time()
         ec.engine = None
         ec.resize(int(n))
@@ -1033,6 +1127,19 @@ class Engine:
                     rb = tt[0].numel() * tt.element_size()
                     g.append((tt.data_ptr(), tt.data_ptr() + N_EXPERTS * rb, rb))
             self.geo.append(g)
+        # #5 host pool: big rows (own va, bank va, row bytes) and small kinds (kind, row bytes) apart
+        self.geo_big = [[(r["va"], r["va"] + r["own"], r["row"]) for r in lc.rows.values()] for lc in ec.layers]
+        self.geo_small = [[(kind, tt[0].numel() * tt.element_size()) for kind in SMALL
+                           for tt in [getattr(lc.layer, kind, None)]
+                           if isinstance(tt, torch.Tensor) and tt.dim() >= 1 and tt.shape[0] == ec.rows_total]
+                          for lc in ec.layers]
+        self.d2h = torch.cuda.Stream()            # eviction copies back to host (exclusive pool)
+        self.leaving: list[tuple] = []             # (event, [(l, e, slot, host row)]) D2H in flight
+        self.leaving_set: set[tuple[int, int]] = set()
+        self.revive: set[tuple[int, int]] = set()  # re-promoted while leaving: keep it in the bank
+        # promotions waiting for a bank slot that a D2H eviction is freeing (kept resident in the
+        # policy; copied the moment the slot frees, instead of being dropped)
+        self.waiting: list[list[int]] = [[] for _ in range(L)]
         self.slot_of = [[-1] * N_EXPERTS for _ in range(L)]         # expert -> slot (-1 none)
         for l in range(L):
             for slot, e in enumerate(ec.slot_owner[l]):
@@ -1051,6 +1158,9 @@ class Engine:
         ev = torch.cuda.Event()
         ev.record()
         self.mfree.append((ev, i))
+        pool = self.ec.pool
+        if pool is not None and pool.pending_free:
+            pool.uploaded(ev)
         return ev
 
     def on_step(self, ntok: int) -> None:
@@ -1061,11 +1171,14 @@ class Engine:
             self.cbuf[i].copy_(ec.load_all, non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()
-            self.ring.append((ev, i, ntok, self.owner.clone()))
+            pool = ec.pool
+            hrow = pool.hrow.clone() if (pool is not None and pool.active) else None
+            self.ring.append((ev, i, ntok, self.owner.clone(), hrow))
         else:
             self.stats["skipped"] += 1             # ring full: this step goes uncounted
         t1 = time.perf_counter(); self.ph["enqueue"] += t1 - t0
         changed = False
+        pool = ec.pool if (ec.pool is not None and ec.pool.active) else None
         while self.inflight and self.inflight[0][0].query():          # publish finished copies
             _, moves = self.inflight.pop(0)
             for l, e, slot in moves:
@@ -1073,18 +1186,27 @@ class Engine:
                     self.phys_host[l, e, 0] = N_EXPERTS + slot
                     ec.where[(l, e)] = slot
                     changed = True
+                    if pool is not None:
+                        pool.after_publish(l, e)
+        if pool is not None and self.leaving:
+            changed = self._finish_leaving(pool) or changed
         t2 = time.perf_counter(); self.ph["publish"] += t2 - t1
         promote_all, evict_all = [], []
         tp = 0.0
         # A big (prefill) step is in flight: leave learning and promotion copies for later, so
         # they don't compete with its host reads on PCIe.
         while ntok <= self.prefill_tok and self.ring and self.ring[0][0].query():
-            _, i, n, owner = self.ring.pop(0)
+            _, i, n, owner, hrow = self.ring.pop(0)
             cur = self.cbuf[i].to(torch.int64)
             self.cfree.append(i)
             if self.prev is not None:
                 d = (cur - self.prev) % (1 << 32)
-                logical = d[:, :N_EXPERTS].clone()
+                if hrow is None:
+                    logical = d[:, :N_EXPERTS].clone()
+                else:                                     # #5: host row j holds expert hrow[l, j]
+                    host = d[:, :N_EXPERTS]
+                    logical = torch.zeros_like(host)
+                    logical.scatter_add_(1, hrow.clamp(min=0), torch.where(hrow >= 0, host, torch.zeros_like(host)))
                 sl = d[:, N_EXPERTS:]
                 valid = owner >= 0
                 logical.scatter_add_(1, owner.clamp(min=0), torch.where(valid, sl, torch.zeros_like(sl)))
@@ -1107,9 +1229,22 @@ class Engine:
         t3 = time.perf_counter(); self.ph["policy"] += tp; self.ph["fold"] += t3 - t2 - tp
         if evict_all or promote_all:
             freed = []
+            need_copy = []
             for l, e in evict_all:
+                if pool is not None and e in self.waiting[l]:
+                    self.waiting[l].remove(e)               # never got a slot: still on host
+                    self.stats["evicted"] += 1
+                    continue
+                if pool is not None:
+                    if (l, e) in self.leaving_set:          # was revived; let the eviction complete
+                        self.revive.discard((l, e))
+                        continue
+                    if pool.host_of[l][e] < 0 and self.slot_of[l][e] >= 0 and \
+                            int(self.phys_host[l, e, 0]) >= N_EXPERTS:
+                        need_copy.append((l, e, self.slot_of[l][e]))   # D2H first; stays mapped
+                        continue
                 ec.where.pop((l, e), None)
-                self.phys_host[l, e, 0] = e
+                self.phys_host[l, e, 0] = pool.host_of[l][e] if pool is not None else e
                 slot = self.slot_of[l][e]
                 if slot >= 0:
                     self.slot_of[l][e] = -1
@@ -1117,6 +1252,12 @@ class Engine:
                     ec.slot_owner[l][slot] = None
                     freed.append((l, slot))
                 self.stats["evicted"] += 1
+            if need_copy:
+                started = pool.evict_copy(self, need_copy)
+                for l, e, _slot, _j in started:
+                    self.leaving_set.add((l, e))
+                for l, e, _slot in set(need_copy) - {(a, b, c) for a, b, c, _ in started}:
+                    self.pol.res[l, e] = True              # no free host row: stays in the bank
             evt = self._upload_map()
             changed = False
             # Freed slots are reusable at once: every copy into a slot runs on the side stream,
@@ -1128,7 +1269,14 @@ class Engine:
             t4 = time.perf_counter(); self.ph["evict"] += t4 - t3
             moves = []
             for l, e in promote_all:
+                if (l, e) in self.leaving_set:     # still in the bank, its copy-out is in flight
+                    self.revive.add((l, e))
+                    pool.stats["revived"] += 1
+                    continue
                 if not self.free[l]:
+                    if pool is not None and len(self.waiting[l]) < self._leaving_in(l):
+                        self.waiting[l].append(e)  # a slot frees when the D2H copy lands
+                        continue
                     self.pol.res[l, e] = False     # no free slot yet: retried when used again
                     continue
                 slot = self.free[l].pop()
@@ -1137,22 +1285,101 @@ class Engine:
                 ec.slot_owner[l][slot] = e
                 moves.append((l, e, slot))
             if moves:
-                dsts, srcs, sizes = [], [], []
-                for l, e, slot in moves:
-                    for own, bank, rb in self.geo[l]:
-                        dsts.append(bank + slot * rb)
-                        srcs.append(own + e * rb)
-                        sizes.append(rb)
-                memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
-                done = torch.cuda.Event()
-                done.record(self.side)
-                self.inflight.append((done, moves))
-                self.stats["promoted"] += len(moves)
+                self._copy_in(moves, pool)
             self.ph["promote"] += time.perf_counter() - t4
         if changed:
             self._upload_map()
         self.stats["steps"] += 1
         self.stats["ms"] += (time.perf_counter() - t0) * 1000
+
+    def _copy_in(self, moves, pool) -> None:
+        """Promotion copies host row -> bank slot on the side stream; published once done."""
+        dsts, srcs, sizes = [], [], []
+        for l, e, slot in moves:
+            src_row = pool.host_of[l][e] if pool is not None else e
+            for own, bank, rb in self.geo[l]:
+                dsts.append(bank + slot * rb)
+                srcs.append(own + src_row * rb)
+                sizes.append(rb)
+        memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
+        done = torch.cuda.Event()
+        done.record(self.side)
+        self.inflight.append((done, moves))
+        self.stats["promoted"] += len(moves)
+
+    def _leaving_in(self, l: int) -> int:
+        return sum(1 for _, items in self.leaving for (ll, _e, _s, _j) in items if ll == l)
+
+    def _finish_leaving(self, pool) -> bool:
+        """D2H eviction copies that landed: point the map at the host row; the bank slot is
+        reusable after this upload (side stream waits on it, as for ordinary evictions)."""
+        ec = self.ec
+        freed = []
+        while self.leaving and self.leaving[0][0].query():
+            _, items = self.leaving.pop(0)
+            for l, e, slot, j in items:
+                self.leaving_set.discard((l, e))
+                pool.host_of[l][e] = j
+                if (l, e) in self.revive:          # re-promoted meanwhile: now in both places
+                    self.revive.discard((l, e))
+                    continue
+                self.phys_host[l, e, 0] = j
+                ec.where.pop((l, e), None)
+                if self.slot_of[l][e] == slot and int(self.owner[l, slot]) == e:
+                    self.slot_of[l][e] = -1
+                    self.owner[l, slot] = -1
+                    ec.slot_owner[l][slot] = None
+                    freed.append((l, slot))
+                self.stats["evicted"] += 1
+        if not freed:
+            return False
+        evt = self._upload_map()
+        self.side.wait_event(evt)
+        for l, slot in freed:
+            self.free[l].append(slot)
+        moves = []                                  # waiting promotions take the freed slots now
+        for l in range(self.L):
+            while self.waiting[l] and self.free[l]:
+                e = self.waiting[l].pop(0)
+                if not bool(self.pol.res[l, e]) or self.slot_of[l][e] >= 0:
+                    continue
+                slot = self.free[l].pop()
+                self.owner[l, slot] = e
+                self.slot_of[l][e] = slot
+                ec.slot_owner[l][slot] = e
+                moves.append((l, e, slot))
+        if moves:
+            self._copy_in(moves, pool)
+            self.stats["waited"] = self.stats.get("waited", 0) + len(moves)
+        return False
+
+    def _publish_all(self) -> None:
+        """Synchronise and settle everything in flight (promotions and D2H evictions)."""
+        ec = self.ec
+        torch.cuda.synchronize()
+        for _, moves in self.inflight:
+            for l, e, slot in moves:
+                if int(self.owner[l, slot]) == e:
+                    self.phys_host[l, e, 0] = N_EXPERTS + slot
+                    ec.where[(l, e)] = slot
+        self.inflight = []
+        pool = ec.pool
+        if pool is not None and pool.active and self.leaving:
+            self._finish_leaving(pool)
+            torch.cuda.synchronize()
+            for _, moves in self.inflight:
+                for l, e, slot in moves:
+                    if int(self.owner[l, slot]) == e:
+                        self.phys_host[l, e, 0] = N_EXPERTS + slot
+                        ec.where[(l, e)] = slot
+            self.inflight = []
+        for l in range(self.L):
+            for e in self.waiting[l]:
+                if self.slot_of[l][e] < 0:
+                    self.pol.res[l, e] = False
+            self.waiting[l] = []
+        self._upload_map()                       # what was just published must reach the device map
+        torch.cuda.synchronize()
 
     def resize(self, n_new: int) -> dict:
         """Live resize under the running engine (#4). Shrinking keeps each layer's best experts (by
@@ -1176,13 +1403,17 @@ class Engine:
             ec.active = n_new
             return {**out, "gib": round(ec.bank_bytes(n_new) / 2**30, 2), "s": round(time.time() - t, 3)}
         # shrink: everything in flight finishes first, then publish what it copied
-        torch.cuda.synchronize()
-        for _, moves in self.inflight:
-            for l, e, slot in moves:
-                if int(self.owner[l, slot]) == e:
-                    self.phys_host[l, e, 0] = N_EXPERTS + slot
-                    ec.where[(l, e)] = slot
-        self.inflight = []
+        self._publish_all()
+        pool = ec.pool if (ec.pool is not None and ec.pool.active) else None
+        if pool is not None:
+            for l in range(self.L):
+                owned = [(int(self.owner[l, s]), s) for s in range(n_old) if int(self.owner[l, s]) >= 0]
+                drop = len(owned) - n_new
+                lack = sum(1 for e, _ in owned if pool.host_of[l][e] < 0)
+                if drop > 0 and min(drop, lack) > len(pool.host_free[l]):
+                    return {**out, "refused": True,
+                            "why": f"host pool: layer {l} needs {min(drop, lack)} free host rows, has "
+                                   f"{len(pool.host_free[l])}; raise PAPE_EXPERT_CACHE_HOST_ROWS / set_host_rows first"}
         evicted = moved = 0
         dsts, srcs, sizes = [], [], []
         for l in range(self.L):
@@ -1234,7 +1465,13 @@ class Engine:
 
     def _evict_one(self, l: int, e: int, slot: int) -> None:
         ec = self.ec
-        self.phys_host[l, e, 0] = e
+        pool = ec.pool if (ec.pool is not None and ec.pool.active) else None
+        if pool is not None:
+            if not pool.evict_sync(self, l, e, slot):
+                raise RuntimeError(f"host pool: no free host row in layer {l}")   # resize checked first
+            self.phys_host[l, e, 0] = pool.host_of[l][e]
+        else:
+            self.phys_host[l, e, 0] = e
         self.owner[l, slot] = -1
         self.slot_of[l][e] = -1
         ec.slot_owner[l][slot] = None
@@ -1258,13 +1495,16 @@ class Engine:
                     bad.append(("owned slot beyond active", l, slot, e))
                 if self.slot_of[l][e] != slot or ec.slot_owner[l][slot] != e:
                     bad.append(("owner/slot_of/slot_owner disagree", l, slot, e))
-                if not bool(self.pol.res[l, e]):
+                if not bool(self.pol.res[l, e]) and (l, e) not in self.leaving_set:
                     bad.append(("owned but not resident in the policy", l, e))
+            pool_on = ec.pool is not None and ec.pool.active
             for e in range(N_EXPERTS):
                 ph = int(self.phys_host[l, e, 0])
+                if pool_on and ph < N_EXPERTS:
+                    continue                       # host rows: HostPool.check
                 if ph != e and (ph < N_EXPERTS or self.owner[l, ph - N_EXPERTS] != e):
                     bad.append(("map points at a slot the expert doesn't own", l, e, ph))
-                if bool(self.pol.res[l, e]) and self.slot_of[l][e] < 0:
+                if bool(self.pol.res[l, e]) and self.slot_of[l][e] < 0 and e not in self.waiting[l]:
                     bad.append(("resident in the policy without a slot", l, e))
             fr = self.free[l]
             if len(set(fr)) != len(fr) or any(s >= ec.active or int(self.owner[l, s]) >= 0 for s in fr):
@@ -1273,6 +1513,8 @@ class Engine:
                 bad.append(("free + owned != active", l))
         if not torch.equal(dev_map, self.phys_host):
             bad.append(("device map != host mirror (pending upload?)",))
+        if ec.pool is not None:
+            bad += ec.pool.check(self)
         return {"ok": not bad, "violations": len(bad), "examples": bad[:5]}
 
     def status(self) -> dict:
@@ -1281,6 +1523,8 @@ class Engine:
         s["host_ms_per_step"] = round(s.pop("ms") / max(1, s["steps"]), 3)
         s["policy"], s["budget"] = self.policy_name, self.budget
         s["phase_ms"] = {k: round(v * 1000 / max(1, s["steps"]), 3) for k, v in self.ph.items()}
+        if self.ec.pool is not None:
+            s["host_pool"] = {**self.ec.pool.status(), "leaving": sum(len(i) for _, i in self.leaving)}
         return s
 
 
@@ -1388,6 +1632,7 @@ class Stager:
             rows = [N_EXPERTS + ec.where[(l, e)] if (l, e) in ec.where else e for e in range(N_EXPERTS)]
         uncached = [e for e in range(N_EXPERTS) if rows[e] < N_EXPERTS]
         staged = uncached[:self.cap]
+        src = [rows[e] for e in staged]                  # host rows (the expert id unless #5 pool)
         base = N_EXPERTS + ec.slots
         for k, e in enumerate(staged):
             rows[e] = base + k
@@ -1396,19 +1641,19 @@ class Stager:
             self.h2d_ev[l].synchronize()                 # a step ago: effectively never waits
         self.pf_host[l, :, 0] = torch.tensor(rows, dtype=torch.int64)
         if n:
-            self.idx_host[l, :n] = torch.tensor(staged, dtype=torch.int64)
+            self.idx_host[l, :n] = torch.tensor(src, dtype=torch.int64)
         fe = self.free_ev[l % self.nbuf]
         if fe is not None:
             self.stream.wait_event(fe)
         dsts, srcs, sizes = [], [], []
         for r in ec.layers[l].rows.values():
             i = 0
-            while i < n:                                 # coalesce runs of consecutive experts
+            while i < n:                                 # coalesce runs of consecutive rows
                 j = i
-                while j + 1 < n and staged[j + 1] == staged[j] + 1:
+                while j + 1 < n and src[j + 1] == src[j] + 1:
                     j += 1
                 dsts.append(r["stage_va"] + i * r["row"])
-                srcs.append(r["va"] + staged[i] * r["row"])
+                srcs.append(r["va"] + src[i] * r["row"])
                 sizes.append((j - i + 1) * r["row"])
                 i = j + 1
         with torch.cuda.stream(self.stream):

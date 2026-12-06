@@ -319,7 +319,61 @@ it now pins the measured best unconditionally.
 (The unpinned run was ~8% slower than an identical run earlier the same day: run-to-run variance on a
 shared host; the test vLLM's disk reads for the n-gram table were only ~13 MB/s.)
 
-## 11. Open
+## 11. Host pool: host RAM only for the experts that don't fit (#5)
+
+Full mode already holds no expert in host RAM (`move_rows("gpu")` releases the pinned copy); the
+production process's 37 GB RSS is the 32 GiB n-gram table (`disk_offload` is vLLM's own flag)
+plus ~4.4 GB of process. In cache mode every expert was pinned (16.7 GiB) even with 72-128 per
+layer also in the bank. Host RAM measured on the host (the pinned memory is allocated by the driver
+and invisible to the container's accounting): the 16 GB config's vLLM freed **22.4 GB** on exit.
+
+Design: the host rows become a pool of H rows per layer, reached through the same expert->row map
+as the bank. Uncached experts live in a host row; a promoted expert drops its host copy when free
+rows run short; evicting one without a copy copies it back (D2H, own stream) and publishes the host
+row when the copy lands.
+
+Simulated first (`cache_sim.py --host-rows --evict-lag`, both traces): −0.8 points of hit rate at
+H=220 and −1.6 at the minimum (H=190, 72 slots) with a one-step copy-back; −2.6 if it took two
+steps. Measured `ec_bw`: D2H runs at 27.7 GB/s idle and 26.6-27.5 under load (H2D drops to
+15-24 GB/s under load, competing with misses): a step's ~43 copy-backs take ~2.7 ms.
+
+Two bugs found on the GPU:
+- a promotion that found its slot still being copied back was dropped while its eviction stood
+  (the bank ran short); now it waits and is copied when the slot frees;
+- the EPLB counters count physical rows, so with the pool the policy credited expert e's use to
+  row j's id and promoted the wrong experts (**47% hits**); the engine now snapshots the host-row
+  owners per step and folds the counters back.
+
+Measured after the fixes (16 GB emulation, onboarding config, 72 slots, 12 seeded sessions per
+point; identical traffic twice differs by 0.5 points):
+
+| H | expert host RAM | hit | sessions | single stream |
+|---|---|---|---|---|
+| 256 (off) | 16.7 GiB | 82.8-82.9% | 105.5-107.7 t/s | 106-118 |
+| 220 | 14.5 GiB | 82.9-83.1% | 106.8-108.3 | 112-120 |
+| 190 (minimum) | 12.6 GiB | 82.3% | 105.6 | 106 |
+
+Same boot, identical soak traffic (2 x 10 seeded sessions per setting, switched live with
+`set_host_rows`, pool off measured first and last to see drift):
+
+| H | hit | sessions |
+|---|---|---|
+| 256 (off; start / end) | 79.6% / 79.2% | 99.8 / 100.0 t/s |
+| 220 | 79.3% | 98.6 |
+| 190 | 79.0% | 98.4 |
+
+Both pool sizes cost about as much as the run's own drift (−0.1 to −0.4 points, ~1.5% t/s).
+
+Validation at H=190 set at boot (the onboarding use): 10-minute soak, 6 live bank resizes (shrinks
+grow the pool: 198, 222, back to 190), an offloaded <-> cache round trip; the hidden fact in a
+~7.5k-token prompt and `ec_check` clean after every block; no errors.
+
+Host level: the run that exited with H=190 freed 18.7 GB vs 22.4 GB without the pool. Activation /
+re-compaction takes ~4 s (between steps). Not supported yet: the production lease path (rows
+aliased to the allocator, and 13 layers whose w2 scales share a segment with the shared expert);
+the boot peak (experts are loaded into all 256 rows first).
+
+## 12. Open
 
 - Seed/override FlashInfer's tactic for the big layout (or re-tune in cache mode).
 - Close the ~5-point engine-lag gap (publish sooner, earlier counters); ~1.2 ms/step of copy
