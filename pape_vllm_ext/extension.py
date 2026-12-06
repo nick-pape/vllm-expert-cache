@@ -22,7 +22,7 @@ class PapeExtension(ExpertOffloadExtension, ExpertCacheExtension):
                    if not (r["alias"] and r["alias"].get("pinned_gpu"))) if profile == "full" and ec.rows_where == "host" else 0
         # what the switch frees before it restores: the bank and the staging buffers
         st = ec.stager
-        freed = ec.bank_bytes(ec.active) + (2 * sum(r["own"] for r in ec.layers[0].rows.values()) if st and st.active else 0)
+        freed = ec.bank_bytes(ec.active) + (st.bytes() if st else 0)
         if need and free + freed < need + 512 * 2**20:
             return {**self.expert_offload_status(), "refused": True,
                     "why": f"needs {need >> 20} MiB, {(free + freed) >> 20} MiB available"}
