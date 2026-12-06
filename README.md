@@ -143,8 +143,9 @@ evicting an expert without one copies it back (D2H, on PCIe's otherwise idle dir
 publishes the host row when the copy lands. Minimum H = 256 - bank + 6. Measured (16 GB card, 72
 slots, seeded traffic): H=220 -> 14.5 GiB of expert RAM, no measurable cost; H=190 -> 12.6 GiB
 (−4.1 GiB), −0.6 points of hit rate, throughput unchanged. Shrinking the bank re-compacts the pool
-first; profile switches return to 256 rows and the pool comes back once the new bank fills.
-`set_host_rows(n)` changes it live. The boot peak is unchanged.
+first (and the pool keeps that larger size until the next re-compaction: growing the bank back
+doesn't shrink it); profile switches return to 256 rows and the pool comes back once the new bank
+fills. `set_host_rows(n)` changes it live. The boot peak is unchanged.
 
 ## vLLM internals this depends on
 
