@@ -1003,6 +1003,9 @@ class Engine:
         self.leaving: list[tuple] = []             # (event, [(l, e, slot, host row)]) D2H in flight
         self.leaving_set: set[tuple[int, int]] = set()
         self.revive: set[tuple[int, int]] = set()  # re-promoted while leaving: keep it in the bank
+        # promotions waiting for a bank slot that a D2H eviction is freeing (kept resident in the
+        # policy; copied the moment the slot frees, instead of being dropped)
+        self.waiting: list[list[int]] = [[] for _ in range(L)]
         self.slot_of = [[-1] * N_EXPERTS for _ in range(L)]         # expert -> slot (-1 none)
         for l in range(L):
             for slot, e in enumerate(ec.slot_owner[l]):
@@ -1087,6 +1090,10 @@ class Engine:
             freed = []
             need_copy = []
             for l, e in evict_all:
+                if pool is not None and e in self.waiting[l]:
+                    self.waiting[l].remove(e)               # never got a slot: still on host
+                    self.stats["evicted"] += 1
+                    continue
                 if pool is not None:
                     if (l, e) in self.leaving_set:          # was revived; let the eviction complete
                         self.revive.discard((l, e))
@@ -1126,6 +1133,9 @@ class Engine:
                     pool.stats["revived"] += 1
                     continue
                 if not self.free[l]:
+                    if pool is not None and len(self.waiting[l]) < self._leaving_in(l):
+                        self.waiting[l].append(e)  # a slot frees when the D2H copy lands
+                        continue
                     self.pol.res[l, e] = False     # no free slot yet: retried when used again
                     continue
                 slot = self.free[l].pop()
@@ -1134,23 +1144,30 @@ class Engine:
                 ec.slot_owner[l][slot] = e
                 moves.append((l, e, slot))
             if moves:
-                dsts, srcs, sizes = [], [], []
-                for l, e, slot in moves:
-                    src_row = pool.host_of[l][e] if pool is not None else e
-                    for own, bank, rb in self.geo[l]:
-                        dsts.append(bank + slot * rb)
-                        srcs.append(own + src_row * rb)
-                        sizes.append(rb)
-                memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
-                done = torch.cuda.Event()
-                done.record(self.side)
-                self.inflight.append((done, moves))
-                self.stats["promoted"] += len(moves)
+                self._copy_in(moves, pool)
             self.ph["promote"] += time.perf_counter() - t4
         if changed:
             self._upload_map()
         self.stats["steps"] += 1
         self.stats["ms"] += (time.perf_counter() - t0) * 1000
+
+    def _copy_in(self, moves, pool) -> None:
+        """Promotion copies host row -> bank slot on the side stream; published once done."""
+        dsts, srcs, sizes = [], [], []
+        for l, e, slot in moves:
+            src_row = pool.host_of[l][e] if pool is not None else e
+            for own, bank, rb in self.geo[l]:
+                dsts.append(bank + slot * rb)
+                srcs.append(own + src_row * rb)
+                sizes.append(rb)
+        memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
+        done = torch.cuda.Event()
+        done.record(self.side)
+        self.inflight.append((done, moves))
+        self.stats["promoted"] += len(moves)
+
+    def _leaving_in(self, l: int) -> int:
+        return sum(1 for _, items in self.leaving for (ll, _e, _s, _j) in items if ll == l)
 
     def _finish_leaving(self, pool) -> bool:
         """D2H eviction copies that landed: point the map at the host row; the bank slot is
@@ -1179,6 +1196,20 @@ class Engine:
         self.side.wait_event(evt)
         for l, slot in freed:
             self.free[l].append(slot)
+        moves = []                                  # waiting promotions take the freed slots now
+        for l in range(self.L):
+            while self.waiting[l] and self.free[l]:
+                e = self.waiting[l].pop(0)
+                if not bool(self.pol.res[l, e]) or self.slot_of[l][e] >= 0:
+                    continue
+                slot = self.free[l].pop()
+                self.owner[l, slot] = e
+                self.slot_of[l][e] = slot
+                ec.slot_owner[l][slot] = e
+                moves.append((l, e, slot))
+        if moves:
+            self._copy_in(moves, pool)
+            self.stats["waited"] = self.stats.get("waited", 0) + len(moves)
         return False
 
     def _publish_all(self) -> None:
@@ -1194,6 +1225,18 @@ class Engine:
         pool = ec.pool
         if pool is not None and pool.active and self.leaving:
             self._finish_leaving(pool)
+            torch.cuda.synchronize()
+            for _, moves in self.inflight:
+                for l, e, slot in moves:
+                    if int(self.owner[l, slot]) == e:
+                        self.phys_host[l, e, 0] = N_EXPERTS + slot
+                        ec.where[(l, e)] = slot
+            self.inflight = []
+        for l in range(self.L):
+            for e in self.waiting[l]:
+                if self.slot_of[l][e] < 0:
+                    self.pol.res[l, e] = False
+            self.waiting[l] = []
         torch.cuda.synchronize()
 
     def resize(self, n_new: int) -> dict:
@@ -1319,7 +1362,7 @@ class Engine:
                     continue                       # host rows: HostPool.check
                 if ph != e and (ph < N_EXPERTS or self.owner[l, ph - N_EXPERTS] != e):
                     bad.append(("map points at a slot the expert doesn't own", l, e, ph))
-                if bool(self.pol.res[l, e]) and self.slot_of[l][e] < 0:
+                if bool(self.pol.res[l, e]) and self.slot_of[l][e] < 0 and e not in self.waiting[l]:
                     bad.append(("resident in the policy without a slot", l, e))
             fr = self.free[l]
             if len(set(fr)) != len(fr) or any(s >= ec.active or int(self.owner[l, s]) >= 0 for s in fr):
