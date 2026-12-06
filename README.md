@@ -63,6 +63,8 @@ per MoE layer, per expert tensor (w13, w2, both block scales):
 
 ## Use
 
+On a 16 GB card (RTX 5070 Ti and similar): see [docs/ONBOARDING-RTX-5070-TI.md](docs/ONBOARDING-RTX-5070-TI.md).
+
 Requirements (as tested): vLLM `0.1.dev26393` (image
 `vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286`),
 a ModelOpt **NVFP4** MoE model on the **FlashInfer CUTLASS** MoE backend, one GPU,
