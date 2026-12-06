@@ -254,7 +254,6 @@ class ExpertCache:
                and hasattr(r.routed_experts, "w13_weight") and r.routed_experts.w13_weight.shape[0] == N_EXPERTS]
         self.load_all = torch.zeros(len(moe), N_EXPERTS + self.slots, dtype=torch.int32, device="cuda")
         self.phys_all = torch.arange(N_EXPERTS, dtype=torch.int64, device="cuda").repeat(len(moe), 1).unsqueeze(2).contiguous()
-        self.phys_pf = (self.phys_all + N_EXPERTS + self.slots).contiguous()   # prefill map: staging rows
         for runner in moe:
             layer = runner.routed_experts
             qm = getattr(layer, "quant_method", None)
@@ -506,7 +505,6 @@ class ExpertCache:
             if isinstance(t, torch.Tensor) and t.dim() >= 1 and t.shape[0] == self.rows_total:
                 t[N_EXPERTS + slot].copy_(t[expert])
         lc.phys[expert, 0] = N_EXPERTS + slot
-        self.phys_pf[layer, expert, 0] = N_EXPERTS + slot
         self.slot_owner[layer][slot] = expert
         self.where[(layer, expert)] = slot
 
@@ -515,7 +513,6 @@ class ExpertCache:
         if slot is None:
             return
         self.layers[layer].phys[expert, 0] = expert
-        self.phys_pf[layer, expert, 0] = N_EXPERTS + self.slots + expert
         self.slot_owner[layer][slot] = None
 
     def clear(self) -> None:
@@ -523,7 +520,6 @@ class ExpertCache:
         self.engine = None
         torch.cuda.synchronize()
         self.phys_all.copy_(torch.arange(N_EXPERTS, device="cuda").repeat(len(self.layers), 1).unsqueeze(2))
-        self.phys_pf.copy_(self.phys_all + N_EXPERTS + self.slots)
         self.where.clear()
         for owners in self.slot_owner:
             owners[:] = [None] * len(owners)
@@ -568,7 +564,8 @@ class ExpertCache:
         self.profile = "cache"
         free, _ = torch.cuda.mem_get_info(self.dev)
         out = {"profile": "cache", "slots": n, "gib": round(self.bank_bytes(n) / 2**30, 2),
-               "staging": bool(self.stager and self.stager.active), "free_mib": free >> 20, "s": round(time.time() - t, 2)}
+               "staging": bool(self.stager and self.stager.active), "staging_mib": (self.stager.bytes() >> 20) if self.stager else 0,
+               "free_mib": free >> 20, "s": round(time.time() - t, 2)}
         log.warning("expert cache: bank backed (first step): %s", out)
         return out
 
@@ -816,7 +813,8 @@ class ExpertCacheExtension:
         if st is None:
             return {"stager": None}
         st.min_tok = int(n)
-        return {"min_tok": st.min_tok, "active": st.active, **st.stats}
+        return {"min_tok": st.min_tok, "active": st.active, "rows": st.cap, "bufs": st.nbuf,
+                "mib": st.bytes() >> 20, **st.stats}
 
     def ec_info(self) -> dict:
         ec = self._ec()
@@ -924,9 +922,6 @@ class Engine:
             ev0.synchronize()                      # 16 uploads behind: effectively never waits
         self.mbuf[i].copy_(self.phys_host)
         self.ec.phys_all.copy_(self.mbuf[i], non_blocking=True)
-        if self.ec.stage:                          # on the GPU, in stream order
-            pa = self.ec.phys_all
-            self.ec.phys_pf.copy_(torch.where(pa < N_EXPERTS, pa + N_EXPERTS + self.ec.slots, pa))
         ev = torch.cuda.Event()
         ev.record()
         self.mfree.append((ev, i))
@@ -1196,12 +1191,14 @@ class Stager:
         self.idx_host = torch.zeros(L, N_EXPERTS, dtype=torch.int64).pin_memory()
         self.pf_dev = torch.zeros(L, N_EXPERTS, 1, dtype=torch.int64, device="cuda")
         self.idx_dev = torch.zeros(L, N_EXPERTS, dtype=torch.int64, device="cuda")
+        self.h2d_ev: list = [None] * L          # last upload from pf_host[l] / idx_host[l]
         for l, lc in enumerate(ec.layers):
             lc.runner._forward_impl = self._wrap(l, lc.runner._forward_impl)
 
     def _cap(self) -> int:
-        if self.rows_cfg == "auto":
-            return max(32, N_EXPERTS - self.ec.active)
+        if self.rows_cfg == "auto":                 # enable() runs before the bank is resized
+            target = int(os.environ.get("PAPE_EXPERT_CACHE_ACTIVE", self.ec.slots))
+            return max(32, N_EXPERTS - max(self.ec.active, target))
         return max(1, min(N_EXPERTS, int(self.rows_cfg)))
 
     def bytes(self, cap: int | None = None) -> int:
@@ -1269,6 +1266,8 @@ class Stager:
         for k, e in enumerate(staged):
             rows[e] = base + k
         n = len(staged)
+        if self.h2d_ev[l] is not None:
+            self.h2d_ev[l].synchronize()                 # a step ago: effectively never waits
         self.pf_host[l, :, 0] = torch.tensor(rows, dtype=torch.int64)
         if n:
             self.idx_host[l, :n] = torch.tensor(staged, dtype=torch.int64)
@@ -1300,6 +1299,7 @@ class Stager:
         ev = torch.cuda.Event()
         ev.record(self.stream)
         self.ready[l] = ev
+        self.h2d_ev[l] = ev
         self.stats["copied_experts"] += n
         self.stats["overflow_experts"] += len(uncached) - n
 
