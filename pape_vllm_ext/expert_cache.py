@@ -800,14 +800,20 @@ class ExpertCacheExtension:
             ec.engine = None
         return ec.engine.status() if ec.engine else {"engine": None}
 
-    def ec_engine_opts(self, fold_wait_us: str = "", reserve: str = "", republish: str = "") -> dict:
-        """#2 knobs, live: fold_wait_us (int), reserve (slots/layer), republish (0/1); "" = unchanged."""
+    def ec_engine_opts(self, fold_wait_us: str = "", reserve: str = "", republish: str = "",
+                       always_wait: str = "", host_delay_ms: str = "", reset: str = "") -> dict:
+        """#2 knobs, live: fold_wait_us (int), reserve (slots/layer), republish (0/1); tests:
+        always_wait (0/1, the pre-#2 copy ordering), host_delay_ms (float, #3), reset (1 = zero
+        the stats). "" = unchanged."""
         eng = self._ec().engine
         if eng is None:
             return {"engine": None}
         return eng.set_opts(int(fold_wait_us) if fold_wait_us != "" else None,
                             int(reserve) if reserve != "" else None,
-                            (republish == "1") if republish != "" else None)
+                            (republish == "1") if republish != "" else None,
+                            (always_wait == "1") if always_wait != "" else None,
+                            float(host_delay_ms) if host_delay_ms != "" else None,
+                            reset == "1")
 
     def ec_cache_size(self, n: str) -> dict:
         """Cache mode at n slots/layer: stop the engine, resize, warm-start from the counters,
@@ -940,6 +946,8 @@ class Engine:
         self.fold_wait_us = int(os.environ.get("PAPE_EXPERT_CACHE_FOLD_WAIT_US", "0"))
         self.reserve = int(os.environ.get("PAPE_EXPERT_CACHE_RESERVE", "0"))
         self.republish = os.environ.get("PAPE_EXPERT_CACHE_REPUBLISH", "1") == "1"
+        self.always_wait = False                  # tests: the pre-#2 behaviour (every copy waits)
+        self.host_delay_ms = 0.0                  # tests (#3): extra host time per hook
         self.unsafe: dict[tuple[int, int], torch.cuda.Event] = {}   # freed slots still readable by queued steps
         self.pol.slots = max(0, ec.active - self.reserve)
         self.ph = {k: 0.0 for k in ("enqueue", "publish", "fold", "policy", "evict", "promote")}
@@ -1041,6 +1049,8 @@ class Engine:
                 ev_u = self.unsafe.pop((l, slot), None)
                 if ev_u is not None and not ev_u.query():
                     wait_for = ev_u                # events are in order: the latest covers all
+            if self.always_wait and freed:
+                wait_for = evt
                 self.owner[l, slot] = e
                 self.slot_of[l][e] = slot
                 ec.slot_owner[l][slot] = e
@@ -1065,6 +1075,10 @@ class Engine:
             changed = self._publish() or changed   # copies that finished while this hook ran
         if changed:
             self._upload_map()
+        if self.host_delay_ms:
+            end = time.perf_counter() + self.host_delay_ms / 1000
+            while time.perf_counter() < end:
+                pass
         self.stats["steps"] += 1
         self.stats["ms"] += (time.perf_counter() - t0) * 1000
 
@@ -1094,7 +1108,16 @@ class Engine:
         return fr.pop(0)
 
     def set_opts(self, fold_wait_us: int | None = None, reserve: int | None = None,
-                 republish: bool | None = None) -> dict:
+                 republish: bool | None = None, always_wait: bool | None = None,
+                 host_delay_ms: float | None = None, reset: bool = False) -> dict:
+        if always_wait is not None:
+            self.always_wait = bool(always_wait)
+        if host_delay_ms is not None:
+            self.host_delay_ms = max(0.0, float(host_delay_ms))
+        if reset:                                  # per-phase numbers in tests
+            for k in self.stats:
+                self.stats[k] = 0.0 if k == "ms" else 0
+            self.ph = {k: 0.0 for k in self.ph}
         if fold_wait_us is not None:
             self.fold_wait_us = max(0, int(fold_wait_us))
         if republish is not None:
@@ -1102,7 +1125,8 @@ class Engine:
         if reserve is not None:
             self.reserve = max(0, min(int(reserve), self.ec.active))
             self.pol.slots = self.ec.active - self.reserve   # the policy evicts down on its next promotions
-        return {"fold_wait_us": self.fold_wait_us, "reserve": self.reserve, "republish": self.republish}
+        return {"fold_wait_us": self.fold_wait_us, "reserve": self.reserve, "republish": self.republish,
+                "always_wait": self.always_wait, "host_delay_ms": self.host_delay_ms}
 
     def resize(self, n_new: int) -> dict:
         """Live resize under the running engine (#4). Shrinking keeps each layer's best experts (by
@@ -1232,7 +1256,8 @@ class Engine:
         s["host_ms_per_step"] = round(s.pop("ms") / max(1, s["steps"]), 3)
         s["counter_age_steps"] = round(s.pop("fold_age") / max(1, s.pop("folds")), 2)   # routing -> policy
         s["publish_age_steps"] = round(s.pop("pub_age") / max(1, s.pop("pubs")), 2)    # copy issued -> published
-        s["opts"] = {"fold_wait_us": self.fold_wait_us, "reserve": self.reserve, "republish": self.republish}
+        s["opts"] = {"fold_wait_us": self.fold_wait_us, "reserve": self.reserve, "republish": self.republish,
+                     "always_wait": self.always_wait, "host_delay_ms": self.host_delay_ms}
         s["policy"], s["budget"] = self.policy_name, self.budget
         s["phase_ms"] = {k: round(v * 1000 / max(1, s["steps"]), 3) for k, v in self.ph.items()}
         return s
