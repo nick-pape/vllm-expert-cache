@@ -120,19 +120,20 @@ def bench_layer(layer, ms: list[int], cands: list[tuple[str, int]], rows: tuple[
 
 def auto_pin(layer, n_gemm1: int = 16, gemm2: tuple[int, ...] = (42, 44, 45, 47)) -> dict:
     """Pick decode tactics for host-resident experts on THIS machine (#1), before graph capture:
-    benchmark layer 0 with every expert a cache miss at M=2 (one stream) and M=8 (~4 streams),
-    keep the fastest tactic per GEMM if it beats the tuner's pick by > 3%, and pin it for
-    buckets 1-4 (from M=2) and 8-16 (from M=8). Skipped if PAPE_EXPERT_CACHE_TACTICS is set or
+    benchmark layer 0 with every expert a cache miss at M=2 (one stream), M=8 (~4 streams) and
+    M=256 (a prefill chunk), keep the fastest tactic per GEMM if it beats the tuner's pick by
+    > 3%, and pin it for buckets 1-4 (from M=2), 8-16 (from M=8) and 32+ (from M=256). Skipped if PAPE_EXPERT_CACHE_TACTICS is set or
     PAPE_EXPERT_CACHE_AUTO_TACTICS=0."""
     import time
     if os.environ.get("PAPE_EXPERT_CACHE_TACTICS") or os.environ.get("PAPE_EXPERT_CACHE_AUTO_TACTICS", "1") == "0":
         return {"skipped": True}
     t0 = time.time()
     cands = [("gemm1", i) for i in range(n_gemm1)] + [("gemm2", i) for i in gemm2]
-    res = bench_layer(layer, [2, 8], cands, (0, 256))
+    res = bench_layer(layer, [2, 8, 256], cands, (0, 256))
     table: dict[str, dict[int, int]] = {}
     chosen = {}
-    for m, buckets in ((2, (1, 2, 4)), (8, (8, 16))):
+    # decode (one stream, ~4 streams) and prefill chunks (unstaged prefill reads host rows too)
+    for m, buckets in ((2, (1, 2, 4)), (8, (8, 16)), (256, (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192))):
         r = res.get(m, {})
         tuned = r.get("tuned")
         for gemm in ("gemm1", "gemm2"):
