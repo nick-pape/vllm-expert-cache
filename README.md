@@ -4,8 +4,8 @@ A **dynamic MoE expert cache for vLLM**, shipped as a plugin + worker extension 
 keep a model's MoE experts in pinned host RAM, keep the *hot* ones in a GPU bank, and swap
 them in and out while vLLM serves, inside captured CUDA graphs.
 
-Built for a homelab where one 32 GB GPU is shared between an always-on LLM (Qwen4-35B-A3B
-NVFP4 on vLLM) and occasional jobs that need ~14 GiB of it for a while (training runs). Before
+Built for a homelab where one 32 GB GPU is shared between an always-on LLM
+([Qwen4-35B-A3B NVFP4](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4) on vLLM) and occasional jobs that need ~14 GiB of it for a while (training runs). Before
 this, lending the GPU meant stopping vLLM (a ~4-5 minute cold start to get it back). Now the
 same vLLM process keeps serving:
 

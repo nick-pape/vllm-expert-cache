@@ -10,6 +10,19 @@ below are **estimates** derived from those measurements and are marked as such.
 > straight to host RAM at load time and be adopted into the cache layout from there. Until #9
 > lands, use the "without the extension" config at the end (vLLM's own offloader).
 
+## The model
+
+**[local-inference-lab/Qwen4-35B-A3B-NVFP4](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4)**
+(ModelOpt mixed precision: NVFP4 experts, FP8/MXFP8 attention and DeltaNet; ~23.6 GiB of
+weights, 16.7 GiB of it experts). This is the checkpoint every number in this repo was measured
+with (revision `2dcbb0bfb2aa`). Other NVFP4 quants of the same model should work if they are
+ModelOpt NVFP4 on the FlashInfer CUTLASS MoE backend; the layout code is tied to that format.
+
+```bash
+huggingface-cli download local-inference-lab/Qwen4-35B-A3B-NVFP4 --revision 2dcbb0bfb2aa \
+  --local-dir /path/to/models/Qwen4-35B-A3B-NVFP4
+```
+
 ## The card
 
 | | RTX 5070 Ti | RTX Pro 4500 (where everything was measured) |
