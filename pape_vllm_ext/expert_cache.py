@@ -800,6 +800,15 @@ class ExpertCacheExtension:
             ec.engine = None
         return ec.engine.status() if ec.engine else {"engine": None}
 
+    def ec_engine_opts(self, fold_wait_us: str = "", reserve: str = "", republish: str = "") -> dict:
+        """#2 knobs, live: fold_wait_us (int), reserve (slots/layer), republish (0/1); "" = unchanged."""
+        eng = self._ec().engine
+        if eng is None:
+            return {"engine": None}
+        return eng.set_opts(int(fold_wait_us) if fold_wait_us != "" else None,
+                            int(reserve) if reserve != "" else None,
+                            (republish == "1") if republish != "" else None)
+
     def ec_cache_size(self, n: str) -> dict:
         """Cache mode at n slots/layer: stop the engine, resize, warm-start from the counters,
         restart the engine (a clean restart; resizing under a live engine is the next step)."""
@@ -872,6 +881,8 @@ class Engine:
          that upload has completed, i.e. once no step can still read it;
       4. promotions: copied host row -> free slot on a side stream; the map entry is pointed at
          the slot on a LATER step, once the copy's own event has completed.
+    Lag (#2): status() reports counter_age_steps (routing -> policy) and publish_age_steps (copy
+    issued -> published); fold_wait_us, reserve and republish (ec_engine_opts) shorten them.
     The compute stream never waits on a copy, and the host never blocks."""
 
     RING = 16
@@ -897,11 +908,11 @@ class Engine:
         self.mbuf = [torch.empty_like(ec.phys_all, device="cpu", pin_memory=True) for _ in range(self.RING)]
         self.cfree = list(range(self.RING))
         self.mfree = [(None, i) for i in range(self.RING)]
-        self.ring: list = []                       # (event, cbuf idx, ntok, owner snapshot)
+        self.ring: list = []                       # (event, cbuf idx, ntok, owner snapshot, step)
         self.prev = None
         self.free: list[list[int]] = [[s for s in range(ec.active) if ec.slot_owner[l][s] is None] for l in range(L)]
         self.reserved: list[tuple] = []            # (event, [(l, slot)]) reusable once event done
-        self.inflight: list[tuple] = []            # (event, [(l, e, slot)]) to publish once done
+        self.inflight: list[tuple] = []            # (event, [(l, e, slot)], step) to publish once done
         self.phys_host = ec.phys_all.cpu()
         # copy geometry per layer: [(own base va, bank base va, row bytes)] for every per-expert tensor
         self.geo = []
@@ -919,7 +930,18 @@ class Engine:
                 if e is not None:
                     self.slot_of[l][e] = slot
         self.stats = {"steps": 0, "decode_hits": 0, "decode_uses": 0, "promoted": 0, "evicted": 0, "skipped": 0,
-                      "ms": 0.0}
+                      "ms": 0.0, "fold_age": 0, "folds": 0, "pub_age": 0, "pubs": 0, "copy_waits": 0, "fold_spins": 0}
+        # #2 (engine lag) knobs, also settable live with ec_engine_opts:
+        #   fold_wait_us: when the GPU has caught up, wait this long for THIS step's counters so the
+        #     policy acts on them now instead of next step (0 = off);
+        #   reserve: slots per layer kept free ahead of time, so promotion copies start at once
+        #     instead of queuing behind the eviction's map upload (0 = off);
+        #   republish: publish copies that finished during this hook at its end (cheap; default on).
+        self.fold_wait_us = int(os.environ.get("PAPE_EXPERT_CACHE_FOLD_WAIT_US", "0"))
+        self.reserve = int(os.environ.get("PAPE_EXPERT_CACHE_RESERVE", "0"))
+        self.republish = os.environ.get("PAPE_EXPERT_CACHE_REPUBLISH", "1") == "1"
+        self.unsafe: dict[tuple[int, int], torch.cuda.Event] = {}   # freed slots still readable by queued steps
+        self.pol.slots = max(0, ec.active - self.reserve)
         self.ph = {k: 0.0 for k in ("enqueue", "publish", "fold", "policy", "evict", "promote")}
 
     def _upload_map(self) -> torch.cuda.Event:
@@ -941,25 +963,28 @@ class Engine:
             self.cbuf[i].copy_(ec.load_all, non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()
-            self.ring.append((ev, i, ntok, self.owner.clone()))
+            self.ring.append((ev, i, ntok, self.owner.clone(), self.stats["steps"]))
         else:
             self.stats["skipped"] += 1             # ring full: this step goes uncounted
         t1 = time.perf_counter(); self.ph["enqueue"] += t1 - t0
-        changed = False
-        while self.inflight and self.inflight[0][0].query():          # publish finished copies
-            _, moves = self.inflight.pop(0)
-            for l, e, slot in moves:
-                if int(self.owner[l, slot]) == e:
-                    self.phys_host[l, e, 0] = N_EXPERTS + slot
-                    ec.where[(l, e)] = slot
-                    changed = True
+        changed = self._publish()
+        # fold_wait: the GPU has caught up (every earlier counter copy has landed), so this step's
+        # copy lands within microseconds: wait for it and act on this step's routing now.
+        if (self.fold_wait_us and ntok <= self.prefill_tok and self.ring
+                and all(r[0].query() for r in self.ring[:-1])):
+            end = time.perf_counter() + self.fold_wait_us / 1e6
+            while not self.ring[-1][0].query() and time.perf_counter() < end:
+                pass
+            self.stats["fold_spins"] += 1
         t2 = time.perf_counter(); self.ph["publish"] += t2 - t1
         promote_all, evict_all = [], []
         tp = 0.0
         # A big (prefill) step is in flight: leave learning and promotion copies for later, so
         # they don't compete with its host reads on PCIe.
         while ntok <= self.prefill_tok and self.ring and self.ring[0][0].query():
-            _, i, n, owner = self.ring.pop(0)
+            _, i, n, owner, born = self.ring.pop(0)
+            self.stats["fold_age"] += self.stats["steps"] - born
+            self.stats["folds"] += 1
             cur = self.cbuf[i].to(torch.int64)
             self.cfree.append(i)
             if self.prev is not None:
@@ -999,19 +1024,23 @@ class Engine:
                 self.stats["evicted"] += 1
             evt = self._upload_map()
             changed = False
-            # Freed slots are reusable at once: every copy into a slot runs on the side stream,
-            # which waits here for this upload (after it, no newly enqueued step reads the slot;
-            # steps enqueued before it finish before the event). FIFO keeps later copies behind it.
-            self.side.wait_event(evt)
+            # A freed slot may still be read by steps enqueued before this upload: a copy into it
+            # must wait for the upload's event (side stream, FIFO). Copies into slots freed earlier
+            # (already safe, e.g. the reserve) start at once.
             for l, slot in freed:
                 self.free[l].append(slot)
+                self.unsafe[(l, slot)] = evt
             t4 = time.perf_counter(); self.ph["evict"] += t4 - t3
             moves = []
+            wait_for = None
             for l, e in promote_all:
                 if not self.free[l]:
                     self.pol.res[l, e] = False     # no free slot yet: retried when used again
                     continue
-                slot = self.free[l].pop()
+                slot = self._take_slot(l)
+                ev_u = self.unsafe.pop((l, slot), None)
+                if ev_u is not None and not ev_u.query():
+                    wait_for = ev_u                # events are in order: the latest covers all
                 self.owner[l, slot] = e
                 self.slot_of[l][e] = slot
                 ec.slot_owner[l][slot] = e
@@ -1023,16 +1052,57 @@ class Engine:
                         dsts.append(bank + slot * rb)
                         srcs.append(own + e * rb)
                         sizes.append(rb)
+                if wait_for is not None:
+                    self.side.wait_event(wait_for)
+                    self.stats["copy_waits"] += 1
                 memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
                 done = torch.cuda.Event()
                 done.record(self.side)
-                self.inflight.append((done, moves))
+                self.inflight.append((done, moves, self.stats["steps"]))
                 self.stats["promoted"] += len(moves)
             self.ph["promote"] += time.perf_counter() - t4
+        if self.republish:
+            changed = self._publish() or changed   # copies that finished while this hook ran
         if changed:
             self._upload_map()
         self.stats["steps"] += 1
         self.stats["ms"] += (time.perf_counter() - t0) * 1000
+
+    def _publish(self) -> bool:
+        """Point the map at promoted experts whose copies have finished (host mirror only; the
+        caller uploads)."""
+        changed = False
+        while self.inflight and self.inflight[0][0].query():
+            _, moves, born = self.inflight.pop(0)
+            self.stats["pub_age"] += self.stats["steps"] - born
+            self.stats["pubs"] += 1
+            for l, e, slot in moves:
+                if int(self.owner[l, slot]) == e:
+                    self.phys_host[l, e, 0] = N_EXPERTS + slot
+                    self.ec.where[(l, e)] = slot
+                    changed = True
+        return changed
+
+    def _take_slot(self, l: int) -> int:
+        """A free slot of layer l, preferring one no queued step can still read."""
+        fr = self.free[l]
+        for i, slot in enumerate(fr):
+            ev = self.unsafe.get((l, slot))
+            if ev is None or ev.query():
+                self.unsafe.pop((l, slot), None)
+                return fr.pop(i)
+        return fr.pop(0)
+
+    def set_opts(self, fold_wait_us: int | None = None, reserve: int | None = None,
+                 republish: bool | None = None) -> dict:
+        if fold_wait_us is not None:
+            self.fold_wait_us = max(0, int(fold_wait_us))
+        if republish is not None:
+            self.republish = bool(republish)
+        if reserve is not None:
+            self.reserve = max(0, min(int(reserve), self.ec.active))
+            self.pol.slots = self.ec.active - self.reserve   # the policy evicts down on its next promotions
+        return {"fold_wait_us": self.fold_wait_us, "reserve": self.reserve, "republish": self.republish}
 
     def resize(self, n_new: int) -> dict:
         """Live resize under the running engine (#4). Shrinking keeps each layer's best experts (by
@@ -1052,12 +1122,13 @@ class Engine:
             torch.cuda.synchronize()
             for l in range(self.L):
                 self.free[l] += list(range(n_old, n_new))
-            self.pol.slots = n_new
+            self.pol.slots = max(0, n_new - self.reserve)
             ec.active = n_new
             return {**out, "gib": round(ec.bank_bytes(n_new) / 2**30, 2), "s": round(time.time() - t, 3)}
         # shrink: everything in flight finishes first, then publish what it copied
         torch.cuda.synchronize()
-        for _, moves in self.inflight:
+        self.unsafe.clear()
+        for _, moves, _born in self.inflight:
             for l, e, slot in moves:
                 if int(self.owner[l, slot]) == e:
                     self.phys_host[l, e, 0] = N_EXPERTS + slot
@@ -1102,7 +1173,7 @@ class Engine:
             after = torch.cuda.Event()
             after.record(self.side)
             torch.cuda.current_stream().wait_event(after)
-        self.pol.slots = n_new
+        self.pol.slots = max(0, n_new - self.reserve)
         self._upload_map()
         torch.cuda.synchronize()
         for b in ec.banks:
@@ -1159,6 +1230,9 @@ class Engine:
         s = dict(self.stats)
         s["hit_rate"] = round(s["decode_hits"] / max(1, s["decode_uses"]), 4)
         s["host_ms_per_step"] = round(s.pop("ms") / max(1, s["steps"]), 3)
+        s["counter_age_steps"] = round(s.pop("fold_age") / max(1, s.pop("folds")), 2)   # routing -> policy
+        s["publish_age_steps"] = round(s.pop("pub_age") / max(1, s.pop("pubs")), 2)    # copy issued -> published
+        s["opts"] = {"fold_wait_us": self.fold_wait_us, "reserve": self.reserve, "republish": self.republish}
         s["policy"], s["budget"] = self.policy_name, self.budget
         s["phase_ms"] = {k: round(v * 1000 / max(1, s["steps"]), 3) for k, v in self.ph.items()}
         return s
