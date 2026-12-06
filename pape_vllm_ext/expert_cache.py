@@ -1046,7 +1046,9 @@ class Engine:
             self.cbuf[i].copy_(ec.load_all, non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()
-            self.ring.append((ev, i, ntok, self.owner.clone()))
+            pool = ec.pool
+            hrow = pool.hrow.clone() if (pool is not None and pool.active) else None
+            self.ring.append((ev, i, ntok, self.owner.clone(), hrow))
         else:
             self.stats["skipped"] += 1             # ring full: this step goes uncounted
         t1 = time.perf_counter(); self.ph["enqueue"] += t1 - t0
@@ -1069,12 +1071,17 @@ class Engine:
         # A big (prefill) step is in flight: leave learning and promotion copies for later, so
         # they don't compete with its host reads on PCIe.
         while ntok <= self.prefill_tok and self.ring and self.ring[0][0].query():
-            _, i, n, owner = self.ring.pop(0)
+            _, i, n, owner, hrow = self.ring.pop(0)
             cur = self.cbuf[i].to(torch.int64)
             self.cfree.append(i)
             if self.prev is not None:
                 d = (cur - self.prev) % (1 << 32)
-                logical = d[:, :N_EXPERTS].clone()
+                if hrow is None:
+                    logical = d[:, :N_EXPERTS].clone()
+                else:                                     # #5: host row j holds expert hrow[l, j]
+                    host = d[:, :N_EXPERTS]
+                    logical = torch.zeros_like(host)
+                    logical.scatter_add_(1, hrow.clamp(min=0), torch.where(hrow >= 0, host, torch.zeros_like(host)))
                 sl = d[:, N_EXPERTS:]
                 valid = owner >= 0
                 logical.scatter_add_(1, owner.clamp(min=0), torch.where(valid, sl, torch.zeros_like(sl)))

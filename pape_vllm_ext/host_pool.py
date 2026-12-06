@@ -40,6 +40,9 @@ class HostPool:
         self.allocs: list[dict] = []      # per layer: kind -> (handle, mapped bytes)
         self.small_orig: list[dict] = []  # per layer: kind -> [256, ...] original per-expert values
         self.small_kinds = SMALL
+        # host row -> expert as a tensor, snapshotted by the engine each step to fold the per-row
+        # counters back to experts (the counters count physical rows)
+        self.hrow = torch.arange(N_EXPERTS, dtype=torch.int64).repeat(L, 1)
         self.stats = {"evict_copies": 0, "evict_free": 0, "evict_blocked": 0, "dropped": 0, "revived": 0}
 
     # ---- geometry --------------------------------------------------------------------------
@@ -126,6 +129,8 @@ class HostPool:
             for j, e in enumerate(keep):
                 hof[e] = j
             self.host_of[l] = hof
+            self.hrow[l].fill_(-1)
+            self.hrow[l, :len(owner)] = torch.tensor(owner, dtype=torch.int64)
             for e in uncached:
                 eng.phys_host[l, e, 0] = hof[e]
         eng._upload_map()
@@ -183,6 +188,7 @@ class HostPool:
                     if int(eng.phys_host[l, e, 0]) < N_EXPERTS:
                         eng.phys_host[l, e, 0] = e
             self.host_of[l] = list(range(N_EXPERTS))
+            self.hrow[l] = torch.arange(N_EXPERTS, dtype=torch.int64)
         if eng is not None:
             eng._upload_map()
         torch.cuda.synchronize()
@@ -213,6 +219,7 @@ class HostPool:
             return
         self.host_of[l][e] = -1
         self.host_owner[l][j] = -1
+        self.hrow[l, j] = -1
         self.pending_free.append((l, j))       # queued steps may still read it: free after the upload
         self.stats["dropped"] += 1
 
@@ -234,6 +241,7 @@ class HostPool:
                 self.stats["evict_blocked"] += 1
                 continue
             self.host_owner[l][j] = e
+            self.hrow[l, j] = e
             for own, bank, rb in eng.geo_big[l]:
                 dsts.append(own + j * rb); srcs.append(bank + slot * rb); sizes.append(rb)
             for kind, rb in eng.geo_small[l]:
@@ -267,6 +275,7 @@ class HostPool:
         eng.d2h.synchronize()
         self.host_of[l][e] = j
         self.host_owner[l][j] = e
+        self.hrow[l, j] = e
         return True
 
     def poll(self, block: bool = False) -> None:
