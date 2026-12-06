@@ -37,7 +37,10 @@ def register() -> None:
             # fastest for host-resident weights on this machine, before CUDA graph capture (#1).
             try:
                 from pape_vllm_ext import tactics
-                tactics.auto_pin(ec.layers[0].layer)
+                cfg = getattr(self, "vllm_config", None)
+                caps = getattr(getattr(cfg, "compilation_config", None), "cudagraph_capture_sizes", None)
+                chunk = getattr(getattr(cfg, "scheduler_config", None), "max_num_batched_tokens", None)
+                tactics.auto_pin(ec.layers[0].layer, tactics.bench_points(caps, chunk))
             except Exception as e:  # never block the boot over tactic tuning
                 log.warning("pape plugin: automatic tactic pinning failed (%r); keeping the tuned tactics", e)
         boot = os.environ.get("PAPE_EXPERT_CACHE_BOOT_PROFILE", "cache" if born else "none")

@@ -118,22 +118,39 @@ def bench_layer(layer, ms: list[int], cands: list[tuple[str, int]], rows: tuple[
     return out
 
 
-def auto_pin(layer, n_gemm1: int = 16, gemm2: tuple[int, ...] = (42, 44, 45, 47)) -> dict:
-    """Pick decode tactics for host-resident experts on THIS machine (#1), before graph capture:
-    benchmark layer 0 with every expert a cache miss at M=2 (one stream), M=8 (~4 streams) and
-    M=256 (a prefill chunk), and pin the fastest tactic per GEMM for buckets 1-4 (from M=2),
-    8-16 (from M=8) and 32+ (from M=256). Skipped if PAPE_EXPERT_CACHE_TACTICS is set or
-    PAPE_EXPERT_CACHE_AUTO_TACTICS=0."""
+BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+
+
+def bench_points(capture_sizes=None, chunk: int | None = None) -> list[int]:
+    """Token counts worth timing for this server: one stream (2 = 1 token + 1 MTP draft), the
+    largest CUDA-graph decode step, and the prefill chunk (--max-num-batched-tokens)."""
+    pts = {2}
+    if capture_sizes:
+        pts.add(int(max(capture_sizes)))
+    pts.add(int(chunk) if chunk else 256)
+    return sorted(pts)
+
+
+def auto_pin(layer, points: list[int] | None = None, n_gemm1: int = 16,
+             gemm2: tuple[int, ...] = (42, 44, 45, 47)) -> dict:
+    """Pick MoE tactics for host-resident experts on THIS machine (#1), before graph capture:
+    benchmark layer 0 with every expert a cache miss at the server's own token counts
+    (`bench_points`: one stream, the largest decode graph, the prefill chunk) and pin the fastest
+    tactic per GEMM; each FlashInfer bucket takes the measured point nearest to it (log scale).
+    Skipped if PAPE_EXPERT_CACHE_TACTICS is set or PAPE_EXPERT_CACHE_AUTO_TACTICS=0."""
+    import math
     import time
     if os.environ.get("PAPE_EXPERT_CACHE_TACTICS") or os.environ.get("PAPE_EXPERT_CACHE_AUTO_TACTICS", "1") == "0":
         return {"skipped": True}
     t0 = time.time()
+    points = sorted(set(points or bench_points()))
     cands = [("gemm1", i) for i in range(n_gemm1)] + [("gemm2", i) for i in gemm2]
-    res = bench_layer(layer, [2, 8, 256], cands, (0, 256))
-    table: dict[str, dict[int, int]] = {}
+    res = {}
+    for m in points:              # fewer repetitions for big chunks: they are slow and stable
+        res.update(bench_layer(layer, [m], cands, (0, 256), reps=5 if m <= 64 else 2))
+    best: dict[tuple[int, str], int] = {}
     chosen = {}
-    # decode (one stream, ~4 streams) and prefill chunks (unstaged prefill reads host rows too)
-    for m, buckets in ((2, (1, 2, 4)), (8, (8, 16)), (256, (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192))):
+    for m in points:
         r = res.get(m, {})
         for gemm in ("gemm1", "gemm2"):
             opts = {k: v for k, v in r.items() if k.startswith(gemm + "=")}
@@ -142,14 +159,20 @@ def auto_pin(layer, n_gemm1: int = 16, gemm2: tuple[int, ...] = (42, 44, 45, 47)
             # Pin the measured best unconditionally: this runs before vLLM's warm-up loads the
             # tuner's persisted winners, so "tuned" here is FlashInfer's default, not the tactic
             # the CUDA graphs would otherwise capture (that one can be ~20% slower on host reads).
-            best = min(opts, key=opts.get)
-            tac = int(best.split("=")[1])
-            for bk in buckets:
-                table.setdefault(gemm, {})[bk] = tac
-            chosen[f"{gemm}@M{m}"] = {"tactic": tac, "ms": round(opts[best], 3),
+            k = min(opts, key=opts.get)
+            best[(m, gemm)] = int(k.split("=")[1])
+            chosen[f"{gemm}@M{m}"] = {"tactic": best[(m, gemm)], "ms": round(opts[k], 3),
                                       "default_ms": round(r["tuned"], 3) if "tuned" in r else None}
+    table: dict[str, dict[int, int]] = {}
+    for gemm in ("gemm1", "gemm2"):
+        ms = [m for m in points if (m, gemm) in best]
+        for bk in BUCKETS:
+            if ms:
+                m = min(ms, key=lambda x: abs(math.log2(x) - math.log2(bk)))
+                table.setdefault(gemm, {})[bk] = best[(m, gemm)]
     TABLE.clear()
     TABLE.update(table)
-    out = {"table": {g: dict(v) for g, v in table.items()}, "chosen": chosen, "s": round(time.time() - t0, 1)}
+    out = {"points": points, "table": {g: dict(v) for g, v in table.items()}, "chosen": chosen,
+           "s": round(time.time() - t0, 1)}
     log.warning("pape tactics: auto-pinned for host-resident experts: %s", out)
     return out
