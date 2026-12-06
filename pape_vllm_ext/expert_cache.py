@@ -157,6 +157,24 @@ class Bank:
         """Back slots [0, n) with real pages and the rest with the dummy. The caller has evicted
         every expert in slots >= n and synchronised."""
         drv = _drv()
+        before = {name: list(k["pages"]) for name, k in self.kinds.items()}
+        try:
+            self._resize_pages(n, dev, drv)
+        except Exception:
+            # put back exactly the pages that existed before (dummy-backed otherwise)
+            for name, k in self.kinds.items():
+                for i, h in enumerate(k["pages"]):
+                    if h is not None and before[name][i] is None:
+                        va = k["va"] + i * self.gran
+                        drv.unmap(va, self.gran)
+                        drv.release(h)
+                        drv.map(va, self.gran, self.dummy)
+                        drv.set_access(va, self.gran, dev)
+                        k["pages"][i] = None
+            raise
+        self.active = n
+
+    def _resize_pages(self, n: int, dev: int, drv) -> None:
         for k in self.kinds.values():
             need = _round(n * k["row"], self.gran) // self.gran
             for i, h in enumerate(k["pages"]):
@@ -173,7 +191,6 @@ class Bank:
                     drv.map(va, self.gran, self.dummy)
                     drv.set_access(va, self.gran, dev)
                     k["pages"][i] = None
-        self.active = n
 
 
 class LayerCache:
@@ -401,10 +418,25 @@ class ExpertCache:
     def bank_bytes(self, n: int | None = None) -> int:
         return sum(b.bytes(n) for b in self.banks)
 
+    def grow_room(self, n_new: int) -> tuple[bool, int, int]:
+        """Whether growing the bank to n_new slots fits: (ok, needed bytes, free bytes). Releases
+        PyTorch's cached-but-free blocks first (heavy prefills leave a lot behind)."""
+        need = self.bank_bytes(n_new) - self.bank_bytes(self.active)
+        if need <= 0:
+            return True, 0, 0
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(self.dev)
+        return free >= need + 256 * 2**20, need, free
+
     def resize(self, n: int) -> dict:
         """Back n slots per layer (0..B) while serving: evict what lives in dropped slots first.
-        With an engine running, the engine does it (#4: keeps its learned state)."""
+        With an engine running, the engine does it (#4: keeps its learned state). A grow that
+        doesn't fit is refused before anything changes."""
         n = max(0, min(int(n), self.slots))
+        ok, need, free = self.grow_room(n)
+        if not ok:
+            return {"refused": True, "why": f"growing to {n} slots needs {need >> 20} MiB (+256), {free >> 20} MiB free",
+                    "from": self.active, "to": self.active}
         if self.engine is not None:
             return self.engine.resize(n)
         t = time.time()
@@ -688,6 +720,8 @@ class ExpertCacheExtension:
                 ec._boot_now()
         with torch.inference_mode(False):
             r = ec.resize(n)
+            if r.get("refused"):
+                return {**self.bank_info(), "refused": True, "why": r["why"]}
             if ec.engine is None and n > 0:
                 ec.engine = Engine(ec, os.environ.get("PAPE_EXPERT_CACHE_POLICY", "classlru"),
                                    int(os.environ.get("PAPE_EXPERT_CACHE_BUDGET", "2")))
@@ -720,51 +754,19 @@ class ExpertCacheExtension:
                 "bank_mib": ec.bank_bytes(ec.active) >> 20, "mib_per_32_slots": ec.bank_bytes(32) >> 20,
                 "free_mib": free >> 20, "engine": ec.engine.status() if ec.engine else None}
 
-    def ec_tactic_bench(self, where: str = "host", ms: str = "2,4,8,16", candidates: str = "", reps: str = "30") -> dict:
-        """Time one MoE layer's expert GEMMs per FlashInfer tactic, EAGERLY, with the weights where
-        they really live: where=host (rows on host: every expert a cache miss) or bank (experts in
-        the bank: all hits). Returns per token count M the time per tactic pair and the best one.
-        Uses layer 0 and random routing; the forced tactic goes through the pinning hook."""
+    def ec_tactic_bench(self, where: str = "host", ms: str = "2,4,8,16", candidates: str = "", reps: str = "20") -> dict:
+        """Time one MoE layer per forced tactic (eager) with the weights where they live: where=host
+        (every expert a cache miss) or bank (all hits). candidates: "g1=12,g2=44,..."."""
         from pape_vllm_ext import tactics
         ec = self._ec()
-        lc = ec.layers[0]
-        layer, qm = lc.layer, lc.layer.quant_method
-        dev = torch.device("cuda", ec.dev)
-        # candidates: "g1=12,g1=13,g2=44" (each forced alone, the other GEMM left as tuned)
         cand = [(c.split("=")[0].replace("g", "gemm"), int(c.split("=")[1])) for c in candidates.split(",") if "=" in c]
-        out: dict = {"where": where, "rows": ec.rows_total}
         if where == "bank" and ec.active < 64:
             return {"error": "bank needs >= 64 active slots for where=bank"}
-        top_k = 8
-        with torch.inference_mode():
-            for m in [int(x) for x in ms.split(",")]:
-                x = torch.randn(m, layer.w2_weight.shape[1], device=dev, dtype=torch.bfloat16) * 0.1
-                w = torch.full((m, top_k), 1.0 / top_k, device=dev, dtype=torch.float32)
-                base = 0 if where == "host" else 256
-                span = 256 if where == "host" else min(ec.active, 64)
-                ids = (torch.stack([torch.randperm(span, device=dev)[:top_k] for _ in range(m)]) + base).to(torch.int32)
-                res = {}
-                for gemm, tac in [(None, None)] + cand:
-                    tactics.FORCE.clear()
-                    if gemm is not None:
-                        tactics.FORCE[gemm] = tac
-                    label = "tuned" if gemm is None else f"{gemm}={tac}"
-                    try:
-                        for _ in range(3):
-                            qm.apply(layer, x, w, ids, None, None)
-                        torch.cuda.synchronize()
-                        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                        a.record()
-                        for _ in range(int(reps)):
-                            qm.apply(layer, x, w, ids, None, None)
-                        b.record()
-                        torch.cuda.synchronize()
-                        res[label] = round(a.elapsed_time(b) / int(reps), 4)
-                    except Exception as e:
-                        res[label] = "error: " + repr(e)[:80]
-                tactics.FORCE.clear()
-                ok = {k: v for k, v in res.items() if isinstance(v, float)}
-                out[str(m)] = {"ms": res, "best": min(ok, key=ok.get) if ok else None}
+        rows = (0, 256) if where == "host" else (256, 256 + min(ec.active, 64))
+        res = tactics.bench_layer(ec.layers[0].layer, [int(x) for x in ms.split(",")], cand, rows, int(reps))
+        out = {"where": where, "rows": ec.rows_total, "pinned": {g: dict(v) for g, v in tactics.TABLE.items()}}
+        for m, r in res.items():
+            out[str(m)] = {"ms": {k: round(v, 4) for k, v in r.items()}, "best": min(r, key=r.get) if r else None}
         return out
 
     def ec_check(self) -> dict:

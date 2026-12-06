@@ -78,3 +78,75 @@ def install() -> None:
 
     search_cache._pape = True
     AutoTuner.search_cache = search_cache
+
+
+def bench_layer(layer, ms: list[int], cands: list[tuple[str, int]], rows: tuple[int, int], reps: int = 5) -> dict:
+    """Time one MoE layer's expert GEMMs per forced tactic, eagerly, routing to rows [lo, hi) of
+    the layer's weights (host rows = cache misses, bank rows = hits). Returns {m: {label: ms}}."""
+    import torch
+    qm = layer.quant_method
+    dev = layer.w13_weight.device
+    lo, hi = rows
+    top_k = 8
+    out: dict = {}
+    with torch.inference_mode():
+        for m in ms:
+            x = torch.randn(m, layer.w2_weight.shape[1], device=dev, dtype=torch.bfloat16) * 0.1
+            w = torch.full((m, top_k), 1.0 / top_k, device=dev, dtype=torch.float32)
+            ids = (torch.stack([torch.randperm(hi - lo, device=dev)[:top_k] for _ in range(m)]) + lo).to(torch.int32)
+            res: dict = {}
+            for gemm, tac in [(None, None)] + list(cands):
+                FORCE.clear()
+                if gemm is not None:
+                    FORCE[gemm] = tac
+                label = "tuned" if gemm is None else f"{gemm}={tac}"
+                try:
+                    for _ in range(2):
+                        qm.apply(layer, x, w, ids, None, None)
+                    torch.cuda.synchronize()
+                    a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    a.record()
+                    for _ in range(reps):
+                        qm.apply(layer, x, w, ids, None, None)
+                    b.record()
+                    torch.cuda.synchronize()
+                    res[label] = a.elapsed_time(b) / reps
+                except Exception:
+                    torch.cuda.synchronize()
+            FORCE.clear()
+            out[m] = res
+    return out
+
+
+def auto_pin(layer, n_gemm1: int = 16, gemm2: tuple[int, ...] = (42, 44, 45, 47)) -> dict:
+    """Pick decode tactics for host-resident experts on THIS machine (#1), before graph capture:
+    benchmark layer 0 with every expert a cache miss at M=2 (one stream) and M=8 (~4 streams),
+    keep the fastest tactic per GEMM if it beats the tuner's pick by > 3%, and pin it for
+    buckets 1-4 (from M=2) and 8-16 (from M=8). Skipped if PAPE_EXPERT_CACHE_TACTICS is set or
+    PAPE_EXPERT_CACHE_AUTO_TACTICS=0."""
+    import time
+    if os.environ.get("PAPE_EXPERT_CACHE_TACTICS") or os.environ.get("PAPE_EXPERT_CACHE_AUTO_TACTICS", "1") == "0":
+        return {"skipped": True}
+    t0 = time.time()
+    cands = [("gemm1", i) for i in range(n_gemm1)] + [("gemm2", i) for i in gemm2]
+    res = bench_layer(layer, [2, 8], cands, (0, 256))
+    table: dict[str, dict[int, int]] = {}
+    chosen = {}
+    for m, buckets in ((2, (1, 2, 4)), (8, (8, 16))):
+        r = res.get(m, {})
+        tuned = r.get("tuned")
+        for gemm in ("gemm1", "gemm2"):
+            opts = {k: v for k, v in r.items() if k.startswith(gemm + "=")}
+            if not opts or tuned is None:
+                continue
+            best = min(opts, key=opts.get)
+            if opts[best] < tuned * 0.97:
+                tac = int(best.split("=")[1])
+                for bk in buckets:
+                    table.setdefault(gemm, {})[bk] = tac
+                chosen[f"{gemm}@M{m}"] = {"tactic": tac, "ms": round(opts[best], 3), "tuned_ms": round(tuned, 3)}
+    TABLE.clear()
+    TABLE.update(table)
+    out = {"table": {g: dict(v) for g, v in table.items()}, "chosen": chosen, "s": round(time.time() - t0, 1)}
+    log.warning("pape tactics: auto-pinned for host-resident experts: %s", out)
+    return out
