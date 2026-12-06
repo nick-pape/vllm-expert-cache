@@ -125,6 +125,13 @@ more isn't free: every reserved row is a row the MoE kernel sees, and FlashInfer
 with it. On a 32 GB card at 262k context, 96 reserved slots (+256 staging rows) fit; 160 ran out of
 memory on the first request in normal mode. See issue #1 / #7.
 
+**MoE kernel tactics for host-resident experts.** FlashInfer tunes its CUTLASS MoE tactics with the
+weights on the GPU; for experts read from host RAM its pick can be ~20% slower than the best. When
+the experts are created in host RAM at boot (small GPUs), the extension times the candidates on that
+machine and pins the fastest before graph capture (`PAPE_EXPERT_CACHE_AUTO_TACTICS=0` turns it off;
+`PAPE_EXPERT_CACHE_TACTICS` pins a table by hand). Normal boots don't pin: a host-friendly table cost
+15-18% at 4 streams with the experts on the GPU.
+
 ## vLLM internals this depends on
 
 `CuMemAllocator.pointer_to_data` (one VMM allocation per segment, handle slot),

@@ -11,7 +11,7 @@ the config below. A real 5070 Ti has ~15% fewer SMs, so expect up to ~15% lower 
 |---|---|
 | [#9](https://github.com/nick-pape/vllm-expert-cache/issues/9): boot straight into cache mode on a 16 GB card | **fixed**: the experts are created in host RAM while the model loads |
 | run on a real 5070 Ti | **reported: 85 t/s single stream** (within the expected ~80-96); more numbers welcome against [What to expect](#what-to-expect) |
-| [#1](https://github.com/nick-pape/vllm-expert-cache/issues/1): slower kernel tactic for cache misses | open, not blocking (affects speed, not whether it runs) |
+| [#1](https://github.com/nick-pape/vllm-expert-cache/issues/1): slower kernel tactic for cache misses | **fixed**: on this setup the extension picks the fastest MoE tactics for host-resident experts at boot (automatic, ~4 s) |
 
 ## The model
 
@@ -212,25 +212,26 @@ How to measure a change: run your normal load for a few minutes and read `expert
 
 ## What to expect
 
-Measured in the 16 GB emulation with the config above. On a real 5070 Ti allow up to ~15% lower
-speed (fewer SMs). If you are far below these, something is wrong: see the checks after the table.
+Measured in the 16 GB emulation with the config above (with automatic tactic pinning). On a real
+5070 Ti allow up to ~15% lower speed (fewer SMs); runs on the same machine varied by up to ~8%. If
+you are far below these, something is wrong: see the checks after the table.
 
 | check | expected | how to see it |
 |---|---|---|
-| boot log | `born_on_host: 160`, `Model loading took 6.93 GiB`, `GPU KV cache size: 70,135 tokens`; on the first request `expert cache: bank backed (first step) ... 'slots': 72` | `docker logs` |
+| boot log | `born_on_host: 160`, `pape tactics: auto-pinned for host-resident experts: {...}`, `Model loading took 6.93 GiB`, `GPU KV cache size: 70,135 tokens`; on the first request `expert cache: bank backed (first step) ... 'slots': 72` | `docker logs` |
 | boot time | ~2-2.5 min (first boot: several more minutes of torch.compile / autotuning) | |
 | GPU memory | steady ~14.8 GB, peak ~15.2 GB | `nvidia-smi` |
 | host RAM | ~27 GB used by vLLM | `free -g` before / after |
 | profile | `"profile": "cache"`, `"bank_slots": 72` | `POST /collective_rpc {"method":"expert_offload_status"}` |
 | answers | correct (e.g. "17 * 23" -> 391); exact wording varies run to run (MTP + batching) | |
-| **single stream** | **~96 t/s** (5070 Ti: ~80-96) | a 400-token reply |
-| 2 streams | ~150 t/s total | |
-| 4 requests at once | ~150 t/s total (2 run, 2 queue: `--max-num-seqs 2`) | |
-| mixed chat sessions | ~85 t/s | |
-| prefill | ~800 t/s (an 18k-token prompt takes ~22 s); see [Increase prefill speed](#increase-prefill-speed-long-prompts) | |
+| **single stream** | **~104 t/s** (5070 Ti: ~90-104; before tactic pinning ~88-96) | a 400-token reply |
+| 2 streams | ~145 t/s total | |
+| 4 requests at once | ~175 t/s total (2 run, 2 queue: `--max-num-seqs 2`) | |
+| mixed chat sessions | ~100 t/s | |
+| prefill | ~1,100 t/s (an 18k-token prompt takes ~16 s); see [Increase prefill speed](#increase-prefill-speed-long-prompts) | |
 | hit rate | ~55% in the first minute, ~84% after a few minutes of use | `engine.hit_rate` in the status |
 | engine overhead | 2.4-3 ms per step | `engine.host_ms_per_step` |
-| `set_expert_profile("offloaded")` (no cache) | ~29 t/s single stream | for comparison |
+| `set_expert_profile("offloaded")` (no cache) | ~41 t/s single stream | for comparison |
 | `set_expert_profile("full")` | refused: "needs 17280 MiB, ... available" | |
 
 **If single-stream speed is well below ~80 t/s:**
@@ -247,6 +248,10 @@ speed (fewer SMs). If you are far below these, something is wrong: see the check
    cover `max-num-seqs x 2` (with MTP).
 6. The n-gram table on a slow disk: put the model on NVMe (or keep the table in RAM if you can
    spare ~32 GB).
+
+**If the automatic tactic pinning seems to make things slower** (compare the `auto-pinned` boot line's
+`ms` with `default_ms`): add `-e PAPE_EXPERT_CACHE_AUTO_TACTICS=0` and restart; that is exactly the
+behaviour before it existed. Nothing is persisted, so it's fully reversible.
 
 **If it fails to start:** out of memory at boot -> lower `PAPE_EXPERT_CACHE_ACTIVE` (64, 56) and
 make sure nothing else uses the GPU; `memlock` errors -> `--ulimit memlock=-1`.
