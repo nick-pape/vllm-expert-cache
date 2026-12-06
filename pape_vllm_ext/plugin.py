@@ -32,6 +32,14 @@ def register() -> None:
         born = bool(BORN)
         ec = ExpertCache(slots)
         ec.build(self.model_runner.get_model())
+        if born and ec.layers:
+            # Experts live in host RAM from boot (small GPUs): choose the MoE tactics that are
+            # fastest for host-resident weights on this machine, before CUDA graph capture (#1).
+            try:
+                from pape_vllm_ext import tactics
+                tactics.auto_pin(ec.layers[0].layer)
+            except Exception as e:  # never block the boot over tactic tuning
+                log.warning("pape plugin: automatic tactic pinning failed (%r); keeping the tuned tactics", e)
         boot = os.environ.get("PAPE_EXPERT_CACHE_BOOT_PROFILE", "cache" if born else "none")
         if boot == "cache":
             ec.boot_cache()
@@ -39,6 +47,11 @@ def register() -> None:
     load_model._pape = True
     Worker.load_model = load_model
     _patch_offloader(slots)
+    try:
+        from pape_vllm_ext import tactics
+        tactics.install()
+    except Exception as e:  # never block vLLM over a tactic table
+        log.warning("pape plugin: tactic pinning unavailable (%r)", e)
 
     orig_exec = Worker.execute_model
 

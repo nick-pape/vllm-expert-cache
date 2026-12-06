@@ -286,7 +286,40 @@ Production flags, cache mode, 4 streams generating during every resize (`set_ban
 - **Reserving 160 slots** instead of 96 (production flags, staging on): out of memory on the
   first request in normal mode (FlashInfer workspace grows with the kernel's row count).
 
-## 10. Open
+## 10. MoE kernel tactics for host-resident experts (#1)
+
+FlashInfer's autotuner picks among ~16 CUTLASS tactics per GEMM, timed with the weights on the GPU,
+where they are within a few percent of each other. Timing one layer per forced tactic
+(`ec_tactic_bench`), 608 kernel rows:
+
+| one layer's expert GEMMs | tuned | best | change |
+|---|---|---|---|
+| host-resident (misses), M=2 | 1.40 ms | 1.11 ms (gemm1 12) | −21% |
+| host-resident, M=8 | 5.05 ms | 3.87 ms | −23% |
+| host-resident, M=64-512 (prefill chunks) | 21.8-24.7 ms | 16.7-19.6 ms | −21 to −23% |
+| bank (hits), any M | 0.27-0.32 ms | within ±3% | — |
+
+A pinned host-friendly table in normal mode (experts on the GPU) cost 15-18% at 4 streams, and the
+tactic is baked into the CUDA graphs at capture, so pinning is only automatic when the experts start
+in host RAM (small GPUs). The first automatic version compared against the "tuned" tactic before
+vLLM's warm-up had loaded the persisted winners (so it saw FlashInfer's default) and pinned nothing;
+it now pins the measured best unconditionally.
+
+16 GB emulation, the onboarding config, same day, minutes apart:
+
+| | unpinned | auto-pinned |
+|---|---|---|
+| single stream | 88 t/s | **104** (+18%) |
+| 2 streams | 141 | 145 |
+| 4 requests (2 at a time) | 139 | **176** (+27%) |
+| mixed sessions | 79.8 | **100.5** (+26%) |
+| prefill (unstaged) | 782 | **1,100** (+41%) |
+| no cache (`offloaded`) | 30 | 41 (+37%) |
+
+(The unpinned run was ~8% slower than an identical run earlier the same day: run-to-run variance on a
+shared host; the test vLLM's disk reads for the n-gram table were only ~13 MB/s.)
+
+## 11. Open
 
 - Seed/override FlashInfer's tactic for the big layout (or re-tune in cache mode).
 - Close the ~5-point engine-lag gap (publish sooner, earlier counters); ~1.2 ms/step of copy
