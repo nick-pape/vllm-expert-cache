@@ -10,7 +10,7 @@ the config below. A real 5070 Ti has ~15% fewer SMs, so expect up to ~15% lower 
 | | status |
 |---|---|
 | [#9](https://github.com/nick-pape/vllm-expert-cache/issues/9): boot straight into cache mode on a 16 GB card | **fixed**: the experts are created in host RAM while the model loads |
-| run on a real 5070 Ti | not yet: please report your numbers against [What to expect](#what-to-expect) |
+| run on a real 5070 Ti | **reported: 85 t/s single stream** (within the expected ~80-96); more numbers welcome against [What to expect](#what-to-expect) |
 | [#1](https://github.com/nick-pape/vllm-expert-cache/issues/1): slower kernel tactic for cache misses | open, not blocking (affects speed, not whether it runs) |
 
 ## The model

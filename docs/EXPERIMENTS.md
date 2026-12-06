@@ -264,12 +264,33 @@ The layout itself is free; above ~288 rows FlashInfer's autotuner (tuned at boot
 the GPU, cached by shape) picks a tactic that is worse for host-resident weights. Open; likely
 also slows cache-mode misses.
 
-## 9. Open
+## 9. Live resize under the engine (#4)
+
+Production flags, cache mode, 4 streams generating during every resize (`set_bank_slots`):
+
+| resize | time | free memory change | evicted / compacted | streams | invariants |
+|---|---|---|---|---|---|
+| 80 -> 32 | 0.42 s | +3,280 MiB | 1,920 / 765 | 4/4 | clean |
+| 32 -> 64 | 0.19 s | −2,160 MiB | — | 4/4 | clean |
+| 64 -> 96 | 0.19 s | −2,160 MiB | — | 4/4 | clean |
+| 96 -> 0 | 0.64 s | +6,480 MiB | 3,840 / 0 | 4/4 | clean |
+| 0 -> 72 | 0.51 s | −4,960 MiB | — | 4/4 | clean |
+
+- **Learned state survives:** hit rate in the minute after a 96 -> 64 shrink: 82.0% live vs
+  80.7% after a clean restart at 64.
+- **`fit_bank`** ("leave X free"): 12 GiB -> 68 slots, 12,649 MiB free; 14 GiB -> 38 slots,
+  14,649 MiB; 16 GiB -> 8 slots, 16,729 MiB.
+- **Stress:** 20 random resizes (0-96) in 2 minutes under continuous mixed load: no request
+  errors, invariants clean, answers correct. Free memory ended 520 MiB below the start (bank
+  accounting exact; probably PyTorch's allocator cache from the load, not verified).
+- **Reserving 160 slots** instead of 96 (production flags, staging on): out of memory on the
+  first request in normal mode (FlashInfer workspace grows with the kernel's row count).
+
+## 10. Open
 
 - Seed/override FlashInfer's tactic for the big layout (or re-tune in cache mode).
 - Close the ~5-point engine-lag gap (publish sooner, earlier counters); ~1.2 ms/step of copy
   bookkeeping left.
-- Resize under the live engine + an API for the GPU arbiter (the mechanism is proven).
 - Host RAM holding only the experts not in the bank (eviction becomes a write-back).
 - A full bank-size curve (0-192 slots) with the live engine.
 - A cross-layer pool once resizing works (hot layers borrow slots).
