@@ -4,11 +4,18 @@ How to run Qwen4-35B-A3B NVFP4 on an RTX 5070 Ti with this extension, and what t
 Everything measured in this repo comes from an RTX Pro 4500 (32 GB); numbers for the 5070 Ti
 below are **estimates** derived from those measurements and are marked as such.
 
-> **Status: needs [#9](https://github.com/nick-pape/vllm-expert-cache/issues/9) first.**
-> Today the extension loads every expert onto the GPU and only then moves them to host RAM.
-> The full model (~23.6 GiB) doesn't fit in 16 GB, so on a 5070 Ti the experts must go
-> straight to host RAM at load time and be adopted into the cache layout from there. Until #9
-> lands, use the "without the extension" config at the end (vLLM's own offloader).
+## Blockers: read this first
+
+| | status | what it means for you |
+|---|---|---|
+| **[#9](https://github.com/nick-pape/vllm-expert-cache/issues/9): boot straight into cache mode** | **open, blocking** | The extension loads every expert onto the GPU before moving them to host RAM; the model is ~23.6 GiB, so **with the extension enabled it runs out of memory at load on a 16 GB card**. `PAPE_EXPERT_CACHE_BOOT_PROFILE` in the config below is part of #9 and does nothing yet. |
+| untested on 16 GB | open | Nothing here has been run on a 5070 Ti; every 5070 Ti number is an estimate from a 32 GB card of the same chip. |
+| [#1](https://github.com/nick-pape/vllm-expert-cache/issues/1): slower kernel tactic for misses with a big bank | open, not blocking | Costs some speed on cache misses; affects the estimates, not whether it runs. |
+
+**What works today:** vLLM's built-in expert offloader, no extension: see
+[Start here today](#start-here-today-no-extension) below. Expect ~30-35 t/s single stream on a
+Gen4 slot with the n-gram table on disk (38 t/s measured on our Gen4 card with it in RAM). The
+extension's cache (~2.5-3x that, estimated) needs #9.
 
 ## The model
 
@@ -215,20 +222,52 @@ How to measure a change: run your normal load for a few minutes and read `expert
    `host_ms_per_step`). Record a trace (`ec_trace start` ... `ec_trace /path.pkl`) and run
    `tools/cache_sim.py` on it to see what other bank sizes would give.
 
-## Expected performance (estimates)
+## Expected performance (estimates, after #9)
 
-From our measurements at 80 slots (121 t/s single stream, ~100 t/s mixed sessions, Gen4 link),
-scaled for ~85% compute and the n-gram table on disk (−10-16%):
+From our measurements at 80 slots on a **Gen4 x16** link (121 t/s single stream, ~100 t/s mixed
+sessions), scaled for ~85% compute and the n-gram table on disk (−10-16%):
 
-| | Gen4 x16 slot | Gen5 x16 slot |
+| | Gen4 x16 (your slot) | for reference: Gen5 x16 |
 |---|---|---|
-| single stream | ~85-100 t/s | ~100-120 t/s |
+| single stream | **~85-100 t/s** | ~100-120 t/s |
 | single stream, n-gram table in RAM | ~95-115 t/s | ~110-135 t/s |
 | prefill (staging off / on) | ~1.2-1.5k / ~3k t/s | ~2-2.5k / ~4-5k t/s |
 
 These are guesses until someone measures; please open an issue with real numbers.
 
-## Without the extension (works today)
+## Start here today (no extension)
+
+Works now: vLLM's built-in offloader keeps every expert in host RAM and reads them over PCIe;
+no cache. Tuned for single-stream speed and low system RAM:
+
+```bash
+docker run --gpus all --ipc=host --ulimit memlock=-1 \
+  -v /path/to/models:/models:ro -p 8000:8000 \
+  vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286 \
+  /models/Qwen4-35B-A3B-NVFP4 --served-model-name qwen4 \
+  --max-model-len 65536 --kv-cache-dtype nvfp4 --kv-cache-memory=920000000 \
+  --engram-config '{"disk_offload": true}' \
+  --cpu-offload-gb 20 --cpu-offload-params experts \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":1,"index_share_for_mtp_iteration":true}' \
+  --max-num-seqs 2 --max-num-batched-tokens 512 \
+  --compilation-config '{"cudagraph_capture_sizes":[1,2,3,4]}' \
+  --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4
+```
+
+| | measured on our card (Gen4 x16, n-gram table in RAM) | expect on a 5070 Ti, Gen4, n-gram on disk |
+|---|---|---|
+| single stream | 38 t/s | ~30-35 t/s |
+| 4 streams total | ~68 t/s | ~55-65 t/s |
+| prefill | ~1.2k t/s | ~1-1.2k t/s |
+| GPU memory | ~11 GB at 262k context | ~9-10 GB at 64k |
+| host RAM | 54 GB (n-gram table in RAM) | ~22-24 GB |
+
+With ~6 GB of GPU memory unused here, raise `--max-model-len` / `--kv-cache-memory` for more
+context, or `--max-num-batched-tokens 2048` for faster prefill. The first boot takes a few
+minutes (weight load + torch.compile + CUDA graph capture); later boots reuse the compile cache
+if you mount a volume at `/root/.cache`.
+
+## Measured reference: experts in host RAM, no cache
 
 vLLM's built-in offloader alone (all experts in host RAM, no cache): drop the `PAPE_*` variables
 and `--worker-extension-cls`, keep `--cpu-offload-gb 20 --cpu-offload-params experts`. We
