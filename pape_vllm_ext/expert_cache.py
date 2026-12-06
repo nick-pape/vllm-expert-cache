@@ -64,7 +64,9 @@ def memcpy(dst: int, src: int, size: int, stream: int = 0) -> None:
 
 def memcpy_batch(dsts: list[int], srcs: list[int], sizes: list[int], stream: int) -> None:
     """Many pointer-to-pointer copies in one driver call (cuMemcpyBatchAsync, CUDA >= 12.8),
-    executed in stream order as a whole."""
+    executed in stream order as a whole. Not on the legacy default stream (0): the driver
+    rejects it with CUDA_ERROR_INVALID_VALUE."""
+    assert stream, "cuMemcpyBatchAsync needs a non-default stream"
     if not dsts:
         return
     cu = _cu()
@@ -400,8 +402,11 @@ class ExpertCache:
         return sum(b.bytes(n) for b in self.banks)
 
     def resize(self, n: int) -> dict:
-        """Back n slots per layer (0..B) while serving: evict what lives in dropped slots first."""
+        """Back n slots per layer (0..B) while serving: evict what lives in dropped slots first.
+        With an engine running, the engine does it (#4: keeps its learned state)."""
         n = max(0, min(int(n), self.slots))
+        if self.engine is not None:
+            return self.engine.resize(n)
         t = time.time()
         for l, owners in enumerate(self.slot_owner):
             for slot in range(n, self.slots):
@@ -669,10 +674,58 @@ class ExpertCacheExtension:
         return {**self.ec_status(), "placed": n * len(top), "s": round(time.time() - t, 2),
                 "static_hit_rate_on_counts": round(hit / max(tot, 1), 4)}
 
-    def ec_resize(self, n: str) -> dict:
+    # ---- live resize API (#4) ------------------------------------------------------------------
+    def set_bank_slots(self, n: str) -> dict:
+        """Resize the bank to n slots per layer while serving, keeping what the engine learned.
+        offloaded + n > 0 -> cache mode (engine starts on the new slots); cache + n = 0 -> the
+        engine idles with no bank; refused in full (every expert is on the GPU already)."""
         ec = self._ec()
-        r = ec.resize(int(n))
-        return {**self.ec_status(), "resize": r}
+        n = max(0, min(int(n), ec.slots))
+        if ec.profile == "full":
+            return {**self.bank_info(), "refused": True, "why": "profile full: all experts are on the GPU"}
+        if ec.boot_pending:
+            with torch.inference_mode(False):
+                ec._boot_now()
+        with torch.inference_mode(False):
+            r = ec.resize(n)
+            if ec.engine is None and n > 0:
+                ec.engine = Engine(ec, os.environ.get("PAPE_EXPERT_CACHE_POLICY", "classlru"),
+                                   int(os.environ.get("PAPE_EXPERT_CACHE_BUDGET", "2")))
+                ec.profile = "cache"
+        return {**self.bank_info(), "resize": r}
+
+    def set_bank_bytes(self, nbytes: str) -> dict:
+        """The largest bank that fits in nbytes."""
+        ec = self._ec()
+        b = int(float(nbytes))
+        n = max((k for k in range(ec.slots + 1) if ec.bank_bytes(k) <= b), default=0)
+        return self.set_bank_slots(str(n))
+
+    def fit_bank(self, free_bytes: str, margin_bytes: str = str(256 * 2**20)) -> dict:
+        """Size the bank so at least free_bytes (+ margin) of GPU memory stays free: the call a GPU
+        arbiter makes ("give me X GiB")."""
+        ec = self._ec()
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(ec.dev)
+        budget = free + ec.bank_bytes(ec.active) - int(float(free_bytes)) - int(float(margin_bytes))
+        n = max((k for k in range(ec.slots + 1) if ec.bank_bytes(k) <= budget), default=0)
+        r = self.set_bank_slots(str(n))
+        r["fit"] = {"want_free_mib": int(float(free_bytes)) >> 20, "free_mib": torch.cuda.mem_get_info(ec.dev)[0] >> 20}
+        return r
+
+    def bank_info(self) -> dict:
+        ec = self._ec()
+        free, _ = torch.cuda.mem_get_info(ec.dev)
+        return {"profile": ec.profile, "slots": ec.active, "max_slots": ec.slots,
+                "bank_mib": ec.bank_bytes(ec.active) >> 20, "mib_per_32_slots": ec.bank_bytes(32) >> 20,
+                "free_mib": free >> 20, "engine": ec.engine.status() if ec.engine else None}
+
+    def ec_check(self) -> dict:
+        ec = self._ec()
+        return ec.engine.check() if ec.engine else {"ok": True, "engine": None}
+
+    def ec_resize(self, n: str) -> dict:
+        return self.set_bank_slots(n)
 
     def ec_record(self, on: str) -> dict:
         self._ec().record.fill_(on == "1")
@@ -930,6 +983,127 @@ class Engine:
             self._upload_map()
         self.stats["steps"] += 1
         self.stats["ms"] += (time.perf_counter() - t0) * 1000
+
+    def resize(self, n_new: int) -> dict:
+        """Live resize under the running engine (#4). Shrinking keeps each layer's best experts (by
+        the policy's decayed use) and compacts them into the remaining slots; growing hands the
+        new slots to the policy. Runs between steps; synchronises the device so no step or copy
+        still touches a page that is unmapped."""
+        ec = self.ec
+        t = time.time()
+        n_old = ec.active
+        n_new = max(0, min(int(n_new), ec.slots))
+        out = {"from": n_old, "to": n_new}
+        if n_new == n_old:
+            return {**out, "s": 0.0}
+        if n_new > n_old:
+            for b in ec.banks:
+                b.resize(n_new, ec.dev)
+            torch.cuda.synchronize()
+            for l in range(self.L):
+                self.free[l] += list(range(n_old, n_new))
+            self.pol.slots = n_new
+            ec.active = n_new
+            return {**out, "gib": round(ec.bank_bytes(n_new) / 2**30, 2), "s": round(time.time() - t, 3)}
+        # shrink: everything in flight finishes first, then publish what it copied
+        torch.cuda.synchronize()
+        for _, moves in self.inflight:
+            for l, e, slot in moves:
+                if int(self.owner[l, slot]) == e:
+                    self.phys_host[l, e, 0] = N_EXPERTS + slot
+                    ec.where[(l, e)] = slot
+        self.inflight = []
+        evicted = moved = 0
+        dsts, srcs, sizes = [], [], []
+        for l in range(self.L):
+            owned = [(int(self.owner[l, s]), s) for s in range(n_old) if int(self.owner[l, s]) >= 0]
+            owned.sort(key=lambda es: -float(self.pol.crf[l, es[0]]))
+            keep, drop = owned[:n_new], owned[n_new:]
+            for e, slot in drop:
+                self._evict_one(l, e, slot)
+                evicted += 1
+            low_free = sorted(s for s in range(n_new) if int(self.owner[l, s]) < 0)
+            for e, slot in keep:
+                if slot < n_new:
+                    continue
+                dst = low_free.pop(0)
+                for own, bank, rb in self.geo[l]:
+                    dsts.append(bank + dst * rb)
+                    srcs.append(bank + slot * rb)
+                    sizes.append(rb)
+                self.owner[l, slot] = -1
+                self.owner[l, dst] = e
+                self.slot_of[l][e] = dst
+                ec.slot_owner[l][slot] = None
+                ec.slot_owner[l][dst] = e
+                if int(self.phys_host[l, e, 0]) == N_EXPERTS + slot:
+                    self.phys_host[l, e, 0] = N_EXPERTS + dst
+                    ec.where[(l, e)] = dst
+                moved += 1
+            self.free[l] = [s for s in range(n_new) if int(self.owner[l, s]) < 0]
+        if dsts:
+            # Bank -> bank, ordered before the map upload. cuMemcpyBatchAsync refuses the legacy
+            # default stream (vLLM's current stream here), so it runs on the side stream between
+            # two events.
+            before = torch.cuda.Event()
+            before.record()
+            self.side.wait_event(before)
+            memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
+            after = torch.cuda.Event()
+            after.record(self.side)
+            torch.cuda.current_stream().wait_event(after)
+        self.pol.slots = n_new
+        self._upload_map()
+        torch.cuda.synchronize()
+        for b in ec.banks:
+            b.resize(n_new, ec.dev)
+        torch.cuda.synchronize()
+        ec.active = n_new
+        return {**out, "evicted": evicted, "compacted": moved, "gib": round(ec.bank_bytes(n_new) / 2**30, 2),
+                "s": round(time.time() - t, 3)}
+
+    def _evict_one(self, l: int, e: int, slot: int) -> None:
+        ec = self.ec
+        self.phys_host[l, e, 0] = e
+        self.owner[l, slot] = -1
+        self.slot_of[l][e] = -1
+        ec.slot_owner[l][slot] = None
+        ec.where.pop((l, e), None)
+        self.pol.res[l, e] = False
+        self.stats["evicted"] += 1
+
+    def check(self) -> dict:
+        """Invariants between the engine's bookkeeping, the cache's and the device map (tests)."""
+        ec = self.ec
+        bad = []
+        dev_map = ec.phys_all.cpu()
+        for l in range(self.L):
+            for slot in range(ec.slots):
+                e = int(self.owner[l, slot])
+                if e < 0:
+                    if ec.slot_owner[l][slot] is not None:
+                        bad.append(("slot_owner set for a free slot", l, slot))
+                    continue
+                if slot >= ec.active:
+                    bad.append(("owned slot beyond active", l, slot, e))
+                if self.slot_of[l][e] != slot or ec.slot_owner[l][slot] != e:
+                    bad.append(("owner/slot_of/slot_owner disagree", l, slot, e))
+                if not bool(self.pol.res[l, e]):
+                    bad.append(("owned but not resident in the policy", l, e))
+            for e in range(N_EXPERTS):
+                ph = int(self.phys_host[l, e, 0])
+                if ph != e and (ph < N_EXPERTS or self.owner[l, ph - N_EXPERTS] != e):
+                    bad.append(("map points at a slot the expert doesn't own", l, e, ph))
+                if bool(self.pol.res[l, e]) and self.slot_of[l][e] < 0:
+                    bad.append(("resident in the policy without a slot", l, e))
+            fr = self.free[l]
+            if len(set(fr)) != len(fr) or any(s >= ec.active or int(self.owner[l, s]) >= 0 for s in fr):
+                bad.append(("bad free list", l))
+            if len(fr) + int((self.owner[l, :ec.active] >= 0).sum()) != ec.active:
+                bad.append(("free + owned != active", l))
+        if not torch.equal(dev_map, self.phys_host):
+            bad.append(("device map != host mirror (pending upload?)",))
+        return {"ok": not bad, "violations": len(bad), "examples": bad[:5]}
 
     def status(self) -> dict:
         s = dict(self.stats)

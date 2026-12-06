@@ -106,7 +106,11 @@ curl -X POST localhost:8000/resume
 |---|---|
 | `set_expert_profile(full\|offloaded\|cache)` | all on GPU / all in host RAM / host RAM + bank + engine; refuses cleanly if a restore wouldn't fit |
 | `expert_offload_status()` | profile, bank size, engine stats (hit rate, promotions, ms/step per phase) |
-| `ec_resize(n)`, `ec_cache_size(n)` | back n bank slots per layer (live) / clean size change with engine restart |
+| `set_bank_slots(n)` | resize the bank to n slots per layer **while serving**, keeping what the engine learned (shrinking keeps each layer's best experts); offloaded + n > 0 starts cache mode; refused in `full` |
+| `set_bank_bytes(bytes)` | the largest bank that fits in `bytes` |
+| `fit_bank(free_bytes)` | the largest bank that still leaves `free_bytes` (+256 MiB) free on the GPU: the call a GPU arbiter makes |
+| `bank_info()`, `ec_check()` | bank size / free memory / engine stats; bookkeeping invariant check (tests) |
+| `ec_cache_size(n)` | size change with a clean engine restart (static warm start) |
 | `ec_trace(start\|<path>)` | record per-step routing (pickle) for `tools/cache_sim.py` |
 | `ec_stage_min(n)`, `ec_counts()`, `ec_status()` | knobs and diagnostics |
 
@@ -115,6 +119,11 @@ the simpler whole-segment offload (`expert_offload.py`: all experts on GPU or al
 
 `tools/cache_sim.py trace.pkl --slots 32,64,96 --budget 2` replays a routing trace through the
 same policy code (LRU, SLRU, ClassLRU, LFU-decay, static, Belady bound).
+
+**Bank size limit.** The bank can grow up to `PAPE_EXPERT_CACHE_SLOTS` (reserved at boot). Reserving
+more isn't free: every reserved row is a row the MoE kernel sees, and FlashInfer's workspace grows
+with it. On a 32 GB card at 262k context, 96 reserved slots (+256 staging rows) fit; 160 ran out of
+memory on the first request in normal mode. See issue #1 / #7.
 
 ## vLLM internals this depends on
 
