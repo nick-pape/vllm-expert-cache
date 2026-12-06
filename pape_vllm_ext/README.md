@@ -1,4 +1,10 @@
-# pape_vllm_ext: homelab extensions for vLLM
+# pape_vllm_ext
+
+See the [top-level README](../README.md) for the expert cache; this file documents the simpler
+whole-segment offload (`expert_offload.py`), which is also the fallback when the cache layout
+is off.
+
+## Original notes
 
 Mounted read-only into the pinned upstream vLLM image (`../../docker-compose.yml`, service
 `vllm`, `PYTHONPATH=/ext`); no fork, no image build.
