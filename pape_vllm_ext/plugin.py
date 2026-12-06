@@ -39,6 +39,11 @@ def register() -> None:
     load_model._pape = True
     Worker.load_model = load_model
     _patch_offloader(slots)
+    try:
+        from pape_vllm_ext import tactics
+        tactics.install()
+    except Exception as e:  # never block vLLM over a tactic table
+        log.warning("pape plugin: tactic pinning unavailable (%r)", e)
 
     orig_exec = Worker.execute_model
 

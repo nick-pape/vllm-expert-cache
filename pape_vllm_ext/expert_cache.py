@@ -720,6 +720,53 @@ class ExpertCacheExtension:
                 "bank_mib": ec.bank_bytes(ec.active) >> 20, "mib_per_32_slots": ec.bank_bytes(32) >> 20,
                 "free_mib": free >> 20, "engine": ec.engine.status() if ec.engine else None}
 
+    def ec_tactic_bench(self, where: str = "host", ms: str = "2,4,8,16", candidates: str = "", reps: str = "30") -> dict:
+        """Time one MoE layer's expert GEMMs per FlashInfer tactic, EAGERLY, with the weights where
+        they really live: where=host (rows on host: every expert a cache miss) or bank (experts in
+        the bank: all hits). Returns per token count M the time per tactic pair and the best one.
+        Uses layer 0 and random routing; the forced tactic goes through the pinning hook."""
+        from pape_vllm_ext import tactics
+        ec = self._ec()
+        lc = ec.layers[0]
+        layer, qm = lc.layer, lc.layer.quant_method
+        dev = torch.device("cuda", ec.dev)
+        # candidates: "g1=12,g1=13,g2=44" (each forced alone, the other GEMM left as tuned)
+        cand = [(c.split("=")[0].replace("g", "gemm"), int(c.split("=")[1])) for c in candidates.split(",") if "=" in c]
+        out: dict = {"where": where, "rows": ec.rows_total}
+        if where == "bank" and ec.active < 64:
+            return {"error": "bank needs >= 64 active slots for where=bank"}
+        top_k = 8
+        with torch.inference_mode():
+            for m in [int(x) for x in ms.split(",")]:
+                x = torch.randn(m, layer.w2_weight.shape[1], device=dev, dtype=torch.bfloat16) * 0.1
+                w = torch.full((m, top_k), 1.0 / top_k, device=dev, dtype=torch.float32)
+                base = 0 if where == "host" else 256
+                span = 256 if where == "host" else min(ec.active, 64)
+                ids = (torch.stack([torch.randperm(span, device=dev)[:top_k] for _ in range(m)]) + base).to(torch.int32)
+                res = {}
+                for gemm, tac in [(None, None)] + cand:
+                    tactics.FORCE.clear()
+                    if gemm is not None:
+                        tactics.FORCE[gemm] = tac
+                    label = "tuned" if gemm is None else f"{gemm}={tac}"
+                    try:
+                        for _ in range(3):
+                            qm.apply(layer, x, w, ids, None, None)
+                        torch.cuda.synchronize()
+                        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                        a.record()
+                        for _ in range(int(reps)):
+                            qm.apply(layer, x, w, ids, None, None)
+                        b.record()
+                        torch.cuda.synchronize()
+                        res[label] = round(a.elapsed_time(b) / int(reps), 4)
+                    except Exception as e:
+                        res[label] = "error: " + repr(e)[:80]
+                tactics.FORCE.clear()
+                ok = {k: v for k, v in res.items() if isinstance(v, float)}
+                out[str(m)] = {"ms": res, "best": min(ok, key=ok.get) if ok else None}
+        return out
+
     def ec_check(self) -> dict:
         ec = self._ec()
         return ec.engine.check() if ec.engine else {"ok": True, "engine": None}
