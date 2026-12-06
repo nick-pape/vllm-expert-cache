@@ -557,13 +557,19 @@ class ExpertCache:
         t = time.time()
         if self.stager is not None:
             self.stager.enable(True)
-        n = int(os.environ.get("PAPE_EXPERT_CACHE_ACTIVE", self.slots))
+        want = int(os.environ.get("PAPE_EXPERT_CACHE_ACTIVE", self.slots))
+        # The largest bank up to ACTIVE that leaves PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB free for
+        # prefill activations (a refused grow used to leave the engine with an empty bank).
+        torch.cuda.empty_cache()
+        free0, _ = torch.cuda.mem_get_info(self.dev)
+        budget = free0 - int(os.environ.get("PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB", "768")) * 2**20
+        n = max((k for k in range(min(want, self.slots) + 1) if self.bank_bytes(k) <= budget), default=0)
         self.resize(n)
         self.engine = Engine(self, os.environ.get("PAPE_EXPERT_CACHE_POLICY", "classlru"),
                              int(os.environ.get("PAPE_EXPERT_CACHE_BUDGET", "2")))
         self.profile = "cache"
         free, _ = torch.cuda.mem_get_info(self.dev)
-        out = {"profile": "cache", "slots": n, "gib": round(self.bank_bytes(n) / 2**30, 2),
+        out = {"profile": "cache", "slots": n, "wanted": want, "gib": round(self.bank_bytes(n) / 2**30, 2),
                "staging": bool(self.stager and self.stager.active), "staging_mib": (self.stager.bytes() >> 20) if self.stager else 0,
                "free_mib": free >> 20, "s": round(time.time() - t, 2)}
         log.warning("expert cache: bank backed (first step): %s", out)
