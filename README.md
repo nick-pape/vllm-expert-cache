@@ -86,6 +86,9 @@ environment:
   PAPE_EXPERT_CACHE_BUDGET: "2"        # promotions per layer per step
   PAPE_EXPERT_CACHE_STAGE: "1"         # prefill staging
   PAPE_EXPERT_CACHE_STAGE_MIN: "512"   # tokens per step above which prefill is staged
+  # PAPE_EXPERT_CACHE_STAGE_ROWS: "256"  # rows per staging buffer, or auto (= experts the bank can't hold)
+  # PAPE_EXPERT_CACHE_STAGE_BUFS: "2"    # 1 halves staging memory (no copy/compute overlap)
+  # PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB: "768"  # small GPUs: free memory the boot bank leaves for prefill
 volumes:
   - type: image
     source: <registry>/pape-vllm-ext:<immutable tag>
