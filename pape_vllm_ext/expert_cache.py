@@ -95,6 +95,34 @@ def _round(n: int, g: int) -> int:
     return (n + g - 1) // g * g
 
 
+# Experts created straight into host rows at load time (small GPUs, #9): data_ptr -> geometry.
+BORN: dict[int, dict] = {}
+
+
+def born_on_host(p: torch.Tensor, slots: int, stage: bool) -> torch.Tensor:
+    """Move a freshly created expert parameter (on the GPU, during model construction) into the
+    own rows of a cache layout range: reserve VA for own rows + bank (+ staging), back the own
+    rows with pinned host memory, copy, and return a tensor of the SAME shape/dtype/size at that
+    address. The loader and the in-place post-processing see an ordinary tensor."""
+    drv = _drv()
+    dev = torch.cuda.current_device()
+    drv.ensure_context(dev)
+    gran = drv.granularity(dev)
+    row = p[0].numel() * p.element_size()
+    own = p.shape[0] * row
+    assert own % gran == 0, (tuple(p.shape), own)
+    bank_size = _round(slots * row, gran)
+    total = own + bank_size + (own if stage else 0)
+    va = drv.reserve(total)
+    h = create_host(own)
+    drv.map(va, own, h)
+    drv.set_access(va, own, dev)
+    memcpy(va, p.data_ptr(), own)
+    torch.cuda.synchronize()
+    BORN[va] = {"handle": h, "own": own, "row": row, "total": total, "bank_size": bank_size}
+    return tensor_at(va, tuple(p.shape), p.dtype)
+
+
 class Bank:
     """One layer's bank: per tensor kind, B slot rows backed page by page (2 MiB). A page is either
     our own device memory or the shared dummy page, so every address stays valid and the bank can
@@ -178,6 +206,7 @@ class ExpertCache:
         self.prev = None
         self.engine = None                   # the live policy engine (cache mode)
         self.profile = "full"
+        self.boot_pending = False
         # Prefill staging (#208 follow-up 3): rows [256+B, 512+B) per layer, backed in cache/offloaded
         # mode by two buffers alternating between layers; big eager steps read experts from there.
         self.stage = os.environ.get("PAPE_EXPERT_CACHE_STAGE", "0") == "1"
@@ -199,7 +228,8 @@ class ExpertCache:
         from vllm.device_allocator.cumem import CuMemAllocator
         import ctypes
         segs = {int(p): (int(d.handle[1]), int(d.handle[3])) for p, d in CuMemAllocator.get_instance().pointer_to_data.items()}
-        self.aliased = self.copied = self.tail_aliased = 0
+        self.aliased = self.copied = self.tail_aliased = self.born = 0
+        host_mode = bool(BORN)
         self.copied_info: list[dict] = []
         moe = [r for r in runners if type(getattr(r.routed_experts, "quant_method", None)).__name__ == "ModelOptNvFp4FusedMoE"
                and hasattr(r.routed_experts, "w13_weight") and r.routed_experts.w13_weight.shape[0] == N_EXPERTS]
@@ -225,8 +255,22 @@ class ExpertCache:
                 assert not self.stage or bank_size == self.slots * row, "staging needs B % 32 == 0"
                 total = own + bank_size + (own if self.stage else 0)
                 p0 = old.data_ptr()
+                if p0 in BORN:
+                    # Born in host rows at load time (#9): already our layout; adopt as is.
+                    b = BORN.pop(p0)
+                    assert (b["own"], b["row"], b["total"]) == (own, row, total), (kind, b, own, row, total)
+                    new = tensor_at(p0, (self.rows_total, *rest), old.dtype)
+                    lc.rows[kind] = {"va": p0, "row": row, "own": own, "handle": b["handle"], "where": "host",
+                                     "total": total, "stage_va": p0 + own + bank_size if self.stage else None,
+                                     "alias": None}
+                    bank.add(kind, row, p0 + own)
+                    torch.cuda.synchronize()
+                    replace_parameter(layer, kind, torch.nn.Parameter(new, requires_grad=False))
+                    self.born += 1
+                    del old
+                    continue
                 host = max((b for b in segs if b <= p0), default=None)
-                tail = (host is not None and host != p0 and p0 + own == host + segs[host][0])
+                tail = (not host_mode and host is not None and host != p0 and p0 + own == host + segs[host][0])
                 if tail:
                     # The tensor is the tail of a segment shared with another weight (13 layers'
                     # w2_weight_scale after their shared expert): map the WHOLE segment just before
@@ -251,7 +295,7 @@ class ExpertCache:
                     continue
                 va = drv.reserve(total)
                 seg = segs.get(old.data_ptr())
-                if seg is not None and seg[0] == own:
+                if not host_mode and seg is not None and seg[0] == own:
                     h = ctypes.c_uint64.from_address(seg[1]).value       # the allocator's handle
                     drv.map(va, own, h)
                     drv.set_access(va, own, self.dev)
@@ -259,6 +303,23 @@ class ExpertCache:
                     # release this handle underneath us on the next empty_cache
                     alias = {"old_va": old.data_ptr(), "slot": seg[1], "keep": old.data}
                     self.aliased += 1
+                elif host_mode:
+                    # Guard (#9): post-processing replaced a born tensor with a GPU one (storage size
+                    # changed). Copy it into host rows so the GPU budget holds; log it loudly.
+                    log.warning("expert cache: %s.%s came back on the GPU after load; moving it to host", lc.name, kind)
+                    h = create_host(own)
+                    drv.map(va, own, h)
+                    drv.set_access(va, own, self.dev)
+                    memcpy(va, old.data_ptr(), own)
+                    torch.cuda.synchronize()
+                    new = tensor_at(va, (self.rows_total, *rest), old.dtype)
+                    lc.rows[kind] = {"va": va, "row": row, "own": own, "handle": h, "where": "host", "total": total,
+                                     "stage_va": va + own + bank_size if self.stage else None, "alias": None}
+                    bank.add(kind, row, va + own)
+                    replace_parameter(layer, kind, torch.nn.Parameter(new, requires_grad=False))
+                    self.copied += 1
+                    del old
+                    continue
                 else:                                                # shares a segment: copy (small)
                     p0 = old.data_ptr()
                     host = max((b for b in segs if b <= p0), default=None)
@@ -316,6 +377,9 @@ class ExpertCache:
             self.layers.append(lc)
             self.banks.append(bank)
             self.slot_owner.append([None] * self.slots)
+        if host_mode:
+            self.rows_where = "host"
+            self.profile = "offloaded"
         t1 = time.time()
         for b in self.banks:
             b.map_dummy(self.dev)
@@ -325,7 +389,7 @@ class ExpertCache:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         free, _ = torch.cuda.mem_get_info(self.dev)
-        out = {"dummy_map_s": round(time.time() - t1, 2), "layers": len(self.layers), "slots": self.slots, "aliased": self.aliased, "copied": self.copied, "tail_aliased": self.tail_aliased, "bank_gib": round(self.bank_bytes() / 2**30, 2),
+        out = {"dummy_map_s": round(time.time() - t1, 2), "layers": len(self.layers), "slots": self.slots, "aliased": self.aliased, "copied": self.copied, "tail_aliased": self.tail_aliased, "born_on_host": self.born, "bank_gib": round(self.bank_bytes() / 2**30, 2),
                "s": round(time.time() - t0, 1), "free_mib": free >> 20}
         log.warning("expert cache layout built: %s", out)
         for ci in self.copied_info[:3]:
@@ -444,6 +508,33 @@ class ExpertCache:
         tot = int(c.sum())
         return sum(int(c[l, experts].sum()) for l, experts in enumerate(top)) / max(tot, 1)
 
+    def boot_cache(self) -> dict:
+        """Start in cache mode (#9): experts already in host RAM. The bank (and staging) are backed on
+        the FIRST engine step, i.e. after vLLM's warm-up, autotuning and CUDA graph capture, which
+        need transient memory of their own: backing them at load time put the boot peak ~4.8 GiB
+        higher. The bank's addresses are dummy-backed until then, so graphs stay valid."""
+        assert self.rows_where == "host", "boot_cache needs the experts in host RAM"
+        self.profile = "cache"
+        self.boot_pending = True
+        log.warning("expert cache: cache mode; bank backed on the first step")
+        return {"profile": "cache", "deferred": True}
+
+    def _boot_now(self) -> dict:
+        self.boot_pending = False
+        t = time.time()
+        if self.stager is not None:
+            self.stager.enable(True)
+        n = int(os.environ.get("PAPE_EXPERT_CACHE_ACTIVE", self.slots))
+        self.resize(n)
+        self.engine = Engine(self, os.environ.get("PAPE_EXPERT_CACHE_POLICY", "classlru"),
+                             int(os.environ.get("PAPE_EXPERT_CACHE_BUDGET", "2")))
+        self.profile = "cache"
+        free, _ = torch.cuda.mem_get_info(self.dev)
+        out = {"profile": "cache", "slots": n, "gib": round(self.bank_bytes(n) / 2**30, 2),
+               "staging": bool(self.stager and self.stager.active), "free_mib": free >> 20, "s": round(time.time() - t, 2)}
+        log.warning("expert cache: bank backed (first step): %s", out)
+        return out
+
     def set_profile(self, profile: str) -> dict:
         """full: all experts on the GPU. offloaded: all on host. cache: on host + a bank of
         PAPE_EXPERT_CACHE_ACTIVE (default: all B) slots per layer, warm-started from the counters,
@@ -451,6 +542,7 @@ class ExpertCache:
         t = time.time()
         if profile not in ("full", "offloaded", "cache"):
             raise ValueError("profile must be full, offloaded or cache")
+        self.boot_pending = False
         self.clear()
         self.resize(0)
         if self.stager is not None:
@@ -476,6 +568,11 @@ class ExpertCache:
 
     # ---- per-step hook (plugin wraps Worker.execute_model) ------------------------------------
     def on_step(self, ntok: int) -> None:
+        if self.boot_pending:
+            # The first step may run under torch.inference_mode (vLLM's worker loop); the engine's
+            # buffers must be ordinary tensors, since later steps update them outside it.
+            with torch.inference_mode(False):
+                self._boot_now()
         if self.engine is not None:
             self.engine.on_step(ntok)
             return                       # the engine records the trace itself (it folds bank hits)
