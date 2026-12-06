@@ -444,11 +444,16 @@ class ExpertCache:
             r = self.engine.resize(n)
             if r.get("refused") and self.pool is not None and self.pool.active and n < self.active:
                 # #5: a smaller bank needs more host rows: grow the pool (re-compact), then retry
-                want = min(N_EXPERTS, N_EXPERTS - n + self.pool.reserve)
-                g = self.set_host_rows(want)
+                # re-compact leaving one free row per expert the shrink drops (+ the usual reserve)
+                base = self.pool.reserve
+                drop = self.active - n
+                want = min(N_EXPERTS, N_EXPERTS - n + base)
+                g = self.set_host_rows(want, reserve=drop + base)
                 if g.get("refused"):
                     return {**r, "pool_grow": g}
                 r = self.engine.resize(n)
+                if self.pool is not None:
+                    self.pool.reserve = base
                 r["pool_grown_to"] = self.host_rows
             return r
         t = time.time()
@@ -646,7 +651,7 @@ class ExpertCache:
         ev.record()
         self.pending.append((ev, buf, ntok))
 
-    def set_host_rows(self, n: int) -> dict:
+    def set_host_rows(self, n: int, reserve: int | None = None) -> dict:
         """#5: host rows per layer. < 256 activates the host pool (needs the engine and a full
         bank); 256 returns to one host row per expert."""
         from pape_vllm_ext.host_pool import HostPool
@@ -657,7 +662,7 @@ class ExpertCache:
         if self.pool is not None and self.pool.active:
             self.pool.deactivate()
         self.host_rows = n
-        self.pool = HostPool(self, n, int(os.environ.get("PAPE_EXPERT_CACHE_HOST_RESERVE", "6")))
+        self.pool = HostPool(self, n, reserve if reserve is not None else int(os.environ.get("PAPE_EXPERT_CACHE_HOST_RESERVE", "6")))
         try:
             return self.pool.activate()
         except Exception as e:
