@@ -59,6 +59,9 @@ class HostPool:
 
     def supported(self) -> str | None:
         ec = self.ec
+        be = getattr(ec, "backend", None)
+        if be is not None and getattr(be, "name", "nvfp4") != "nvfp4":
+            return f"host pool is only validated on the NVFP4 backend (this is {be.name})"
         if ec.rows_where != "host":
             return "experts not in host rows"
         for lc in ec.layers:

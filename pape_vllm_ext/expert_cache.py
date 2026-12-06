@@ -27,8 +27,116 @@ import torch
 log = logging.getLogger("pape.expert_cache")
 
 N_EXPERTS = 256
-BIG = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")   # VMM-backed rows
+BIG = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")   # VMM-backed rows (NVFP4)
 SMALL = ("w13_weight_scale_2", "w2_weight_scale_2", "w13_input_scale", "w2_input_scale")
+
+# GPU memory in use (all processes) when the worker started loading the model: what the rest of
+# the machine (desktop, other apps, this process's CUDA context) held before vLLM's own weights.
+# Set by the plugin; PAPE_GPU_BUDGET_MIB caps vLLM's own use relative to it (docs/MARLIN.md).
+# Our CUDA context already exists when it is taken (~900 MiB under WSL2), so the budget doesn't
+# count it: to ring-fence a card that also drives a desktop, use PAPE_GPU_KEEP_FREE_MIB instead.
+BASELINE: dict[str, int] = {}
+
+
+def gpu_budget_room(dev: int, free: int, reserve: int) -> int | None:
+    """Bytes the bank may still take under PAPE_GPU_BUDGET_MIB (None: no budget set).
+
+    vLLM's own GPU use is estimated as (device memory in use now) - BASELINE["used"] (in use when
+    the worker started loading the model: the desktop, other apps, this process's CUDA context).
+    The bank may grow until vLLM's use + reserve reaches the budget. Under WSL2/WDDM per-process
+    GPU memory isn't reported (nvidia-smi shows N/A), hence the device-wide difference: if other
+    apps grow their GPU use after boot, the estimate counts it against vLLM (conservative)."""
+    raw = os.environ.get("PAPE_GPU_BUDGET_MIB", "")
+    if not raw or "used" not in BASELINE:
+        if raw:
+            log.warning("expert cache: PAPE_GPU_BUDGET_MIB set but no baseline was recorded; ignoring it")
+        return None
+    total = torch.cuda.mem_get_info(dev)[1]
+    ours = (total - free) - BASELINE["used"]
+    room = int(raw) * 2**20 - ours - reserve
+    log.warning("expert cache: GPU budget %s MiB, vLLM uses ~%d MiB (baseline %d MiB held by others), "
+                "reserve %d MiB -> bank room %d MiB", raw, ours >> 20, BASELINE["used"] >> 20,
+                reserve >> 20, room >> 20)
+    return max(0, room)
+
+
+class NvFp4Backend:
+    """ModelOpt NVFP4 experts on FlashInfer's CUTLASS MoE (Blackwell). The original path."""
+    name = "nvfp4"
+    big = BIG
+    tactics = True              # FlashInfer tactic pinning applies (tactics.py)
+
+    @staticmethod
+    def matches(layer) -> bool:
+        qm = getattr(layer, "quant_method", None)
+        return (type(qm).__name__ == "ModelOptNvFp4FusedMoE" and hasattr(layer, "w13_weight")
+                and layer.w13_weight.shape[0] == N_EXPERTS)
+
+    @staticmethod
+    def rebuild(ec: "ExpertCache", layer, qm, fused: dict) -> None:
+        qm._build_moe_kernel(layer)                         # the kernel captures the new tensors
+        # The rebuild re-runs FlashInferExperts.process_weights_after_loading, which multiplies
+        # w13/w2_weight_scale_2 by the input scales IN PLACE: they were fused at load already.
+        # Put the fused values back (in place: the kernel holds these tensors).
+        for kind, val in fused.items():
+            getattr(layer, kind).data.copy_(val)
+        torch.cuda.synchronize()
+        fe = qm.moe_kernel.fused_experts
+        for attr in ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit", "fake_input_scale"):
+            t = getattr(fe, attr, None)
+            if isinstance(t, torch.Tensor) and t.dim() == 1 and t.shape[0] == N_EXPERTS:
+                setattr(fe, attr, torch.cat([t, t[:1].expand(ec.slots)]).contiguous())
+
+
+class MarlinWNA16Backend:
+    """compressed-tensors WNA16 (e.g. INT4 W4A16 group 128, symmetric) on vLLM's Marlin MoE
+    kernel: Ampere/Ada (sm_80+), e.g. ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound on an RTX 3090.
+
+    After process_weights_after_loading the Marlin-repacked tensors keep the expert dim first and
+    contiguous per expert: w13_weight_packed [E, K/16, 2N*2] int32, w2_weight_packed [E, N/16,
+    K*2] int32, w13/w2_weight_scale [E, groups, N] bf16 (marlin_moe_permute_scales). w13_weight /
+    w2_weight are plain aliases of the packed params (re-pointed here). No per-expert small tensors
+    for symmetric INT4 (no zero points, global scales or biases): asymmetric/bias layers are skipped."""
+    name = "marlin_wna16"
+    big = ("w13_weight_packed", "w2_weight_packed", "w13_weight_scale", "w2_weight_scale")
+    tactics = False             # no FlashInfer autotuner on this path
+
+    @staticmethod
+    def matches(layer) -> bool:
+        qm = getattr(layer, "quant_method", None)
+        if type(qm).__name__ != "CompressedTensorsWNA16MoEMethod" or not getattr(qm, "is_marlin", False):
+            return False
+        p = getattr(layer, "w13_weight_packed", None)
+        if p is None or p.shape[0] != N_EXPERTS:
+            return False
+        if any(getattr(layer, n, None) is not None for n in ("w13_weight_zero_point", "w2_weight_zero_point",
+                                                              "w13_bias", "w2_bias")):
+            log.warning("expert cache: %s has zero points or biases: not supported, left as is",
+                        getattr(layer, "layer_name", "?"))
+            return False
+        return True
+
+    @staticmethod
+    def rebuild(ec: "ExpertCache", layer, qm, fused: dict) -> None:
+        layer.w13_weight = layer.w13_weight_packed      # the modular kernel reads these names
+        layer.w2_weight = layer.w2_weight_packed
+        # fused_marlin_moe aligns tokens with moe_align_block_size(..., global_num_experts,
+        # ignore_invalid_experts=True): rows >= global_num_experts (our bank / staging rows) would
+        # be DROPPED silently. The router keeps its own count (256 logical experts); this one is
+        # only the physical row count the kernel sees (= w13_weight.shape[0]).
+        layer.global_num_experts = ec.rows_total
+        qm._setup_kernel(layer)                         # kernel + quant config on the new tensors
+        torch.cuda.synchronize()
+
+
+BACKENDS = (NvFp4Backend, MarlinWNA16Backend)
+
+
+def backend_of(layer):
+    for be in BACKENDS:
+        if be.matches(layer):
+            return be
+    return None
 
 
 def _drv():
@@ -231,6 +339,7 @@ class ExpertCache:
         self.stage = os.environ.get("PAPE_EXPERT_CACHE_STAGE", "0") == "1"
         self.rows_total = N_EXPERTS + slots + (N_EXPERTS if self.stage else 0)
         self.stager = None
+        self.backend = None                  # NvFp4Backend | MarlinWNA16Backend, set by build()
         # #5: host rows per layer in cache mode (256 = every expert keeps its host row)
         self.host_rows = int(os.environ.get("PAPE_EXPERT_CACHE_HOST_ROWS", str(N_EXPERTS)))
         self.pool = None
@@ -252,22 +361,27 @@ class ExpertCache:
         import ctypes
         segs = {int(p): (int(d.handle[1]), int(d.handle[3])) for p, d in CuMemAllocator.get_instance().pointer_to_data.items()}
         self.aliased = self.copied = self.tail_aliased = self.born = 0
-        host_mode = bool(BORN)
         self.copied_info: list[dict] = []
-        moe = [r for r in runners if type(getattr(r.routed_experts, "quant_method", None)).__name__ == "ModelOptNvFp4FusedMoE"
-               and hasattr(r.routed_experts, "w13_weight") and r.routed_experts.w13_weight.shape[0] == N_EXPERTS]
+        found = [(r, backend_of(r.routed_experts)) for r in runners]
+        kinds = {be.name for _, be in found if be is not None}
+        if len(kinds) > 1:
+            raise RuntimeError(f"expert cache: mixed MoE backends {kinds}; one per model is supported")
+        moe = [r for r, be in found if be is not None]          # skips e.g. the MTP draft's experts
+        be = self.backend = next((b for _, b in found if b is not None), None)
+        # Marlin (no load-time 'born on host' path): with a cache/offloaded boot profile, the
+        # experts are loaded on the GPU as usual and moved into host rows here, one layer at a time
+        # (the whole model must fit on the GPU once, at load; docs/MARLIN.md).
+        host_build = (not BORN and be is MarlinWNA16Backend
+                      and os.environ.get("PAPE_EXPERT_CACHE_BOOT_PROFILE", "none") in ("cache", "offloaded"))
+        host_mode = bool(BORN) or host_build
         self.load_all = torch.zeros(len(moe), N_EXPERTS + self.slots, dtype=torch.int32, device="cuda")
         self.phys_all = torch.arange(N_EXPERTS, dtype=torch.int64, device="cuda").repeat(len(moe), 1).unsqueeze(2).contiguous()
         for runner in moe:
             layer = runner.routed_experts
             qm = getattr(layer, "quant_method", None)
-            if type(qm).__name__ != "ModelOptNvFp4FusedMoE" or not hasattr(layer, "w13_weight"):
-                continue                                        # e.g. the BF16 MTP draft experts
-            if layer.w13_weight.shape[0] != N_EXPERTS:
-                continue
             lc = LayerCache(len(self.layers), getattr(layer, "layer_name", "?"), layer, runner)
             bank = Bank(self.slots, self.gran, self.dummy)
-            for kind in BIG:
+            for kind in be.big:
                 old = getattr(layer, kind)
                 rest = tuple(old.shape[1:])
                 row = old[0].numel() * old.element_size()
@@ -328,7 +442,9 @@ class ExpertCache:
                 elif host_mode:
                     # Guard (#9): post-processing replaced a born tensor with a GPU one (storage size
                     # changed). Copy it into host rows so the GPU budget holds; log it loudly.
-                    log.warning("expert cache: %s.%s came back on the GPU after load; moving it to host", lc.name, kind)
+                    # Marlin host_build: the normal path (loaded on the GPU, moved to host here).
+                    if not host_build:
+                        log.warning("expert cache: %s.%s came back on the GPU after load; moving it to host", lc.name, kind)
                     h = create_host(own)
                     drv.map(va, own, h)
                     drv.set_access(va, own, self.dev)
@@ -373,20 +489,15 @@ class ExpertCache:
                 new = torch.cat(parts).contiguous()
                 fused[kind] = new.clone()
                 replace_parameter(layer, kind, torch.nn.Parameter(new, requires_grad=False))
-            qm._build_moe_kernel(layer)                         # the kernel captures the new tensors
-            # The rebuild re-runs FlashInferExperts.process_weights_after_loading, which multiplies
-            # w13/w2_weight_scale_2 by the input scales IN PLACE: they were fused at load already.
-            # Put the fused values back (in place: the kernel holds these tensors).
-            for kind, val in fused.items():
-                getattr(layer, kind).data.copy_(val)
-            torch.cuda.synchronize()
+            be.rebuild(self, layer, qm, fused)
+            if be is MarlinWNA16Backend:
+                # The old GPU tensors are now unreferenced (the w13/w2_weight aliases were re-pointed
+                # in rebuild): give them back before the next layer, or torch's cache holds every
+                # layer's old experts while the copies (VMM, outside torch) need the same memory.
+                torch.cuda.empty_cache()
             if not self.layers:
-                log.warning("expert cache: first layer rebuilt, %d MiB free", torch.cuda.mem_get_info(self.dev)[0] >> 20)
-            fe = qm.moe_kernel.fused_experts
-            for attr in ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit", "fake_input_scale"):
-                t = getattr(fe, attr, None)
-                if isinstance(t, torch.Tensor) and t.dim() == 1 and t.shape[0] == N_EXPERTS:
-                    setattr(fe, attr, torch.cat([t, t[:1].expand(self.slots)]).contiguous())
+                log.warning("expert cache: first layer rebuilt (%s), %d MiB free", be.name,
+                            torch.cuda.mem_get_info(self.dev)[0] >> 20)
             lc.phys = self.phys_all[len(self.layers)]          # [256, 1], a contiguous view
             lc.load = self.load_all[len(self.layers)]          # a contiguous row view
             st = EplbLayerState()
@@ -411,7 +522,8 @@ class ExpertCache:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         free, _ = torch.cuda.mem_get_info(self.dev)
-        out = {"dummy_map_s": round(time.time() - t1, 2), "layers": len(self.layers), "slots": self.slots, "aliased": self.aliased, "copied": self.copied, "tail_aliased": self.tail_aliased, "born_on_host": self.born, "bank_gib": round(self.bank_bytes() / 2**30, 2),
+        out = {"backend": be.name if be else None, "host_build": host_build,
+               "dummy_map_s": round(time.time() - t1, 2), "layers": len(self.layers), "slots": self.slots, "aliased": self.aliased, "copied": self.copied, "tail_aliased": self.tail_aliased, "born_on_host": self.born, "bank_gib": round(self.bank_bytes() / 2**30, 2),
                "s": round(time.time() - t0, 1), "free_mib": free >> 20}
         log.warning("expert cache layout built: %s", out)
         for ci in self.copied_info[:3]:
@@ -580,7 +692,15 @@ class ExpertCache:
         # prefill activations (a refused grow used to leave the engine with an empty bank).
         torch.cuda.empty_cache()
         free0, _ = torch.cuda.mem_get_info(self.dev)
-        budget = free0 - int(os.environ.get("PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB", "768")) * 2**20
+        reserve = int(os.environ.get("PAPE_EXPERT_CACHE_BOOT_RESERVE_MIB", "768")) * 2**20
+        # PAPE_GPU_KEEP_FREE_MIB: device memory to leave free after the bank (a ring-fence for a
+        # card that also drives a desktop). Device-wide, so it covers our own CUDA context too,
+        # which PAPE_GPU_BUDGET_MIB's baseline doesn't. Prefill peaks dip ~150 MiB below it.
+        keep_free = int(os.environ.get("PAPE_GPU_KEEP_FREE_MIB", "0")) * 2**20
+        budget = free0 - max(reserve, keep_free)
+        cap = gpu_budget_room(self.dev, free0, reserve)
+        if cap is not None:
+            budget = min(budget, cap)
         n = max((k for k in range(min(want, self.slots) + 1) if self.bank_bytes(k) <= budget), default=0)
         self.resize(n)
         self.engine = Engine(self, os.environ.get("PAPE_EXPERT_CACHE_POLICY", "classlru"),

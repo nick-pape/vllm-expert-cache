@@ -7,7 +7,12 @@ GPUs smaller than the model (#9): with vLLM's offloader on (`--cpu-offload-gb N
 --cpu-offload-params experts`), the target model's NVFP4 expert tensors are created straight in
 the layout's host rows as each layer is constructed (the MTP draft's experts stay on the GPU), the
 layout adopts them, and the worker starts in cache mode (PAPE_EXPERT_CACHE_BOOT_PROFILE, default
-"cache" in that case; "none" to start offloaded)."""
+"cache" in that case; "none" to start offloaded).
+
+Marlin WNA16 experts (Ampere/Ada, docs/MARLIN.md) have no load-time path: the model loads on the
+GPU as usual and, with PAPE_EXPERT_CACHE_BOOT_PROFILE=cache (or offloaded), build() moves the
+experts into host rows. Don't pass --cpu-offload-params for them. Under WSL2 also set
+VLLM_WSL2_ENABLE_PIN_MEMORY=1 (vLLM's own switch; pinned memory works there)."""
 import logging
 import os
 
@@ -27,12 +32,25 @@ def register() -> None:
     orig = Worker.load_model
 
     def load_model(self, *args, **kwargs):
+        from pape_vllm_ext.expert_cache import BASELINE, BORN, ExpertCache
+        try:
+            # GPU memory held before vLLM's weights (desktop, other apps, our CUDA context): the
+            # reference for PAPE_GPU_BUDGET_MIB (vLLM's own use = in use now - this). Since our CUDA
+            # context already exists here (~900 MiB under WSL2), the budget doesn't count it; to
+            # ring-fence a card that drives a desktop, PAPE_GPU_KEEP_FREE_MIB (device-wide) is simpler.
+            import torch
+            free, total = torch.cuda.mem_get_info()
+            BASELINE["used"] = total - free
+            log.warning("pape plugin: GPU baseline before load: %d MiB in use of %d MiB",
+                        (total - free) >> 20, total >> 20)
+        except Exception as e:  # the budget is optional; never block the boot over it
+            log.warning("pape plugin: no GPU baseline (%r): PAPE_GPU_BUDGET_MIB will be ignored", e)
         orig(self, *args, **kwargs)
-        from pape_vllm_ext.expert_cache import BORN, ExpertCache
         born = bool(BORN)
         ec = ExpertCache(slots)
         ec.build(self.model_runner.get_model())
-        if born and ec.layers:
+        host_rows = ec.rows_where == "host"         # born on host (NVFP4) or moved at build (Marlin)
+        if born and ec.layers and getattr(ec.backend, "tactics", False):
             # Experts live in host RAM from boot (small GPUs): choose the MoE tactics that are
             # fastest for host-resident weights on this machine, before CUDA graph capture (#1).
             try:
@@ -41,8 +59,11 @@ def register() -> None:
             except Exception as e:  # never block the boot over tactic tuning
                 log.warning("pape plugin: automatic tactic pinning failed (%r); keeping the tuned tactics", e)
         boot = os.environ.get("PAPE_EXPERT_CACHE_BOOT_PROFILE", "cache" if born else "none")
-        if boot == "cache":
+        if boot == "cache" and host_rows:
             ec.boot_cache()
+        elif boot == "cache":
+            log.warning("pape plugin: boot profile 'cache' but the experts are on the GPU "
+                        "(backend %s): staying in 'full'", getattr(ec.backend, "name", None))
 
     load_model._pape = True
     Worker.load_model = load_model
@@ -114,4 +135,7 @@ def _patch_offloader(slots: int) -> None:
 
     offload._pape = True
     UVAOffloader._maybe_offload_to_cpu = offload
-    log.warning("pape plugin: NVFP4 experts will be created in host rows when the UVA offloader runs")
+    # Installed unconditionally, but it only acts when vLLM's offloader runs (--cpu-offload-params
+    # experts) on NVFP4 experts; Marlin WNA16 experts move to host rows at build() instead.
+    log.warning("pape plugin: UVA offloader hook installed (NVFP4 experts go straight to host rows "
+                "if --cpu-offload-params experts is set; otherwise it does nothing)")
