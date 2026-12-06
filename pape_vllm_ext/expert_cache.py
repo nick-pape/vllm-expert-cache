@@ -772,6 +772,48 @@ class ExpertCacheExtension:
             out[str(m)] = {"ms": {k: round(v, 4) for k, v in r.items()}, "best": min(r, key=r.get) if r else None}
         return out
 
+    def ec_bw(self, experts: str = "40,80", reps: str = "5") -> dict:
+        """#5 pre-bench: time batched copies of real expert rows the way the engine issues them
+        (one cuMemcpyBatchAsync on a side stream, every per-expert tensor row): host rows -> a GPU
+        scratch buffer (promotion direction) and GPU -> a pinned host scratch buffer (the eviction
+        copy an exclusive cache would need). Needs the experts in host rows."""
+        ec = self._ec()
+        if ec.rows_where != "host":
+            return {"error": "needs the experts in host rows (cache/offloaded)"}
+        lc = ec.layers[0]
+        per = [(r["va"], r["row"]) for r in lc.rows.values()]
+        out = {"bytes_per_expert": sum(rb for _, rb in per)}
+        side = torch.cuda.Stream()
+        for n in [int(x) for x in experts.split(",")]:
+            total = n * out["bytes_per_expert"]
+            gpu = torch.empty(total, dtype=torch.uint8, device="cuda")
+            host = torch.empty(total, dtype=torch.uint8, pin_memory=True)
+            res = {}
+            for name in ("h2d", "d2h"):
+                ms = []
+                for k in range(int(reps)):
+                    dsts, srcs, sizes = [], [], []
+                    off = 0
+                    for i in range(n):
+                        e = (i * 7 + k) % N_EXPERTS
+                        for va, rb in per:
+                            if name == "h2d":
+                                dsts.append(gpu.data_ptr() + off); srcs.append(va + e * rb)
+                            else:
+                                dsts.append(host.data_ptr() + off); srcs.append(gpu.data_ptr() + off)
+                            sizes.append(rb); off += rb
+                    a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    a.record(side)
+                    memcpy_batch(dsts, srcs, sizes, side.cuda_stream)
+                    b.record(side)
+                    b.synchronize()
+                    ms.append(a.elapsed_time(b))
+                ms.sort()
+                res[name] = {"ms_median": round(ms[len(ms) // 2], 3), "gb_s": round(total / (ms[len(ms) // 2] / 1000) / 1e9, 1)}
+            out[str(n)] = res
+            del gpu, host
+        return out
+
     def ec_check(self) -> dict:
         ec = self._ec()
         return ec.engine.check() if ec.engine else {"ok": True, "engine": None}
