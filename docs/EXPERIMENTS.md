@@ -353,6 +353,21 @@ point; identical traffic twice differs by 0.5 points):
 | 220 | 14.5 GiB | 82.9-83.1% | 106.8-108.3 | 112-120 |
 | 190 (minimum) | 12.6 GiB | 82.3% | 105.6 | 106 |
 
+Same boot, identical soak traffic (2 x 10 seeded sessions per setting, switched live with
+`set_host_rows`, pool off measured first and last to see drift):
+
+| H | hit | sessions |
+|---|---|---|
+| 256 (off; start / end) | 79.6% / 79.2% | 99.8 / 100.0 t/s |
+| 220 | 79.3% | 98.6 |
+| 190 | 79.0% | 98.4 |
+
+Both pool sizes cost about as much as the run's own drift (−0.1 to −0.4 points, ~1.5% t/s).
+
+Validation at H=190 set at boot (the onboarding use): 10-minute soak, 6 live bank resizes (shrinks
+grow the pool: 198, 222, back to 190), an offloaded <-> cache round trip; the hidden fact in a
+~7.5k-token prompt and `ec_check` clean after every block; no errors.
+
 Host level: the run that exited with H=190 freed 18.7 GB vs 22.4 GB without the pool. Activation /
 re-compaction takes ~4 s (between steps). Not supported yet: the production lease path (rows
 aliased to the allocator, and 13 layers whose w2 scales share a segment with the shared expert);

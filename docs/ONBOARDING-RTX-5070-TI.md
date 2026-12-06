@@ -10,6 +10,7 @@ the config below. A real 5070 Ti has ~15% fewer SMs, so expect up to ~15% lower 
 | | status |
 |---|---|
 | [#9](https://github.com/nick-pape/vllm-expert-cache/issues/9): boot straight into cache mode on a 16 GB card | **fixed**: the experts are created in host RAM while the model loads |
+| [#5](https://github.com/nick-pape/vllm-expert-cache/issues/5): host RAM holds every expert | **fixed (opt-in)**: `-e PAPE_EXPERT_CACHE_HOST_ROWS=190` saves ~4.4 GB once warm, see [Lower system RAM](#lower-system-ram) |
 | run on a real 5070 Ti | **reported: 85 t/s single stream, ~1,200 t/s prefill** (with automatic tactic pinning); more numbers welcome against [What to expect](#what-to-expect) |
 | faster prefill | **config change, not yet validated on 16 GB**: see the [addendum](#addendum-faster-prefill-config-only) |
 | [#1](https://github.com/nick-pape/vllm-expert-cache/issues/1): slower kernel tactic for cache misses | **fixed**: on this setup the extension picks the fastest MoE tactics for host-resident experts at boot (automatic, ~4 s) |
@@ -147,10 +148,11 @@ out of the expert bank, and 32 bank slots = 2.1 GiB. After a change, check `nvid
 2. **The experts are held once** (automatic): the extension creates them directly in its host-RAM
    layout during load, so vLLM never keeps a second pinned copy.
 3. **Fewer sequences**: `--max-num-seqs 1` trims the vLLM process a little (small, ~hundreds of MB).
-4. **Host pool** (`-e PAPE_EXPERT_CACHE_HOST_ROWS=190`): host RAM holds only the experts that
-   aren't in the bank, instead of all 256 per layer. With the 72-slot bank: **−4.4 GB** steady
-   state (~22.4 -> ~18 GB), measured cost ~0.6 points of hit rate and no measurable throughput
-   loss; `220` saves ~2.3 GB at no measurable cost. Minimum = `256 - bank slots + 6`.
+4. **Host pool** (`-e PAPE_EXPERT_CACHE_HOST_ROWS=190`, recommended): host RAM holds only the
+   experts that aren't in the bank, instead of all 256 per layer. With the 72-slot bank: **−4.4 GB**
+   steady state (~22.4 -> ~18 GB) for ~0.4 points of hit rate and ~1.5% throughput (measured on
+   identical traffic; about the run-to-run noise); `220` saves ~2.3 GB. Minimum =
+   `256 - bank slots + 6` (with another `PAPE_EXPERT_CACHE_ACTIVE`, use that).
    It switches on by itself a few minutes after boot, once the bank has filled; **the boot peak
    is unchanged** (all experts land in host RAM while the model loads), so size RAM for ~22 GB at
    startup. Off (`256`, the default) is exactly the old behaviour.
@@ -206,7 +208,7 @@ The sliders, roughly in order of impact. "Slots" = bank slots per layer (32 slot
 |---|---|---|---|---|
 | **MTP** (`--speculative-config`) | on | off | ~1.8 GiB -> ~27 more slots (72 -> ~99), fewer experts per step (no draft verification) | the drafted token per step; MTP gave the bigger single-stream win on our card, but with a smaller bank it's worth measuring |
 | **n-gram table** (`--engram-config`) | on disk | in RAM (drop the flag) | +10-16% decode | ~32 GB more system RAM |
-| **host pool** (`PAPE_EXPERT_CACHE_HOST_ROWS`) | 256 (off) | 220 / 190 | −2.3 / −4.4 GB system RAM once warm | ~0 / ~0.6 points of hit rate (no measurable t/s); boot peak unchanged |
+| **host pool** (`PAPE_EXPERT_CACHE_HOST_ROWS`) | 256 (off) | 220 / 190 | −2.3 / −4.4 GB system RAM once warm | −0.1 / −0.4 points of hit rate, ~1.5% t/s (measured); boot peak unchanged |
 | **context** (`--max-model-len`, `--kv-cache-memory`) | 64k | 128k / 262k | longer conversations | 0.45 / 1.25 GiB -> ~7 / ~19 fewer slots (1 GiB of KV ~ 150k tokens) |
 | **concurrency** (`--max-num-seqs`, capture sizes) | 2 | 4 (sizes `[1,2,3,4,6,8]`) | more requests at once (decode scales with batching) | ~0.3-0.5 GiB more activations/graphs; misses grow with the union of experts per step |
 | **chunk size** (`--max-num-batched-tokens`) | 512 | 2048 | prefill ~1.3-1.8k -> ~3k t/s (emulation) | ~0.7 GB GPU memory (~10 slots, or pay with vision off) |
