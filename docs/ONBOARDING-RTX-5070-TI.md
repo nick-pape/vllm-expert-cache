@@ -10,7 +10,8 @@ the config below. A real 5070 Ti has ~15% fewer SMs, so expect up to ~15% lower 
 | | status |
 |---|---|
 | [#9](https://github.com/nick-pape/vllm-expert-cache/issues/9): boot straight into cache mode on a 16 GB card | **fixed**: the experts are created in host RAM while the model loads |
-| run on a real 5070 Ti | **reported: 85 t/s single stream** (within the expected ~80-96); more numbers welcome against [What to expect](#what-to-expect) |
+| run on a real 5070 Ti | **reported: 85 t/s single stream, ~1,200 t/s prefill** (with automatic tactic pinning); more numbers welcome against [What to expect](#what-to-expect) |
+| faster prefill | **config change, not yet validated on 16 GB**: see the [addendum](#addendum-faster-prefill-config-only) |
 | [#1](https://github.com/nick-pape/vllm-expert-cache/issues/1): slower kernel tactic for cache misses | **fixed**: on this setup the extension picks the fastest MoE tactics for host-resident experts at boot (automatic, ~4 s) |
 
 ## The model
@@ -114,7 +115,7 @@ Why each choice:
 - **`--cpu-offload-params experts`**: with the extension, the experts are created directly in its
   host-RAM layout while the model loads (vLLM never holds a second copy), and vLLM starts in cache
   mode. There is no `full` profile on this card (it's refused).
-- **Bank 72 slots** (`SLOTS=96` reserved so it can grow live with `ec_resize`): the biggest bank
+- **Bank 72 slots** (`SLOTS=96` reserved so it can grow live with `set_bank_slots`): the biggest bank
   that leaves ~0.7 GiB at peak. Bank size is the main single-stream lever (our static test:
   32 -> 64 -> 96 slots took one stream from 56 -> 71 -> 114 t/s).
 - **MTP on**: MTP is the other big single-stream lever. It costs ~1.8 GiB (~27 slots) and makes
@@ -125,7 +126,8 @@ Why each choice:
   `max-num-seqs x (1 + MTP tokens)`, or steps fall back to eager at ~1/4 speed.
 - **n-gram table on disk** (`--engram-config '{"disk_offload": true}'`): saves ~32 GB of RAM; we
   measured −10% to −16% decode for it. The OS page cache keeps the hot rows in free RAM anyway.
-- **Staging off**: prefill isn't the priority, and the 0.84 GiB buys ~13 bank slots.
+- **Staging off**: on this card it costs bank slots for little gain; bigger chunks are the better
+  prefill lever (see the [addendum](#addendum-faster-prefill-config-only)).
 - **`--kv-cache-memory`** explicit (bytes): the bank is allocated after vLLM's own sizing, so
   vLLM must not size the KV cache to fill the card.
 - **FlashInfer CUTLASS MoE backend** (the default here). Reports for sm_120 describe garbage
@@ -163,8 +165,8 @@ out of the expert bank, and 32 bank slots = 2.1 GiB. After a change, check `nvid
 3. **n-gram table in RAM** (drop `--engram-config`): +10-16%, costs ~32 GB RAM.
 4. **Faster PCIe**: a CPU-attached Gen5 x16 slot roughly doubles the speed of every cache miss.
 5. **Keep the hit rate up**: `PAPE_EXPERT_CACHE_BUDGET=2` (1 costs ~1 point); ClassLRU policy.
-6. Watch issue #1: with fewer kernel rows (`SLOTS=32`, 288 rows) FlashInfer keeps a faster tactic
-   for misses, but the bank is then tiny. Only worth it if your hit rate is low.
+6. **Vision off** if you don't send images: see the [addendum](#addendum-faster-prefill-config-only);
+   ~850 MiB of vision weights is ~12 more slots.
 
 ### Increase context length
 
@@ -181,10 +183,12 @@ KV cache (NVFP4) costs ~6.8 MiB per 1k tokens (+~0.4 GiB fixed): 1 GiB ~ 150k to
 
 ### Increase prefill speed (long prompts)
 
-1. **Staging on**: `PAPE_EXPERT_CACHE_STAGE=1` (`PAPE_EXPERT_CACHE_STAGE_MIN=512`): ~3x faster
-   prefill (1.2k -> 3.7k t/s on our card); costs 0.84 GiB (~13 slots).
-2. **Bigger chunks**: `--max-num-batched-tokens 1024` or `2048` (fewer, larger steps; 2048 adds a
-   fixed 512 MiB scratch): another ~13 slots at 2048.
+1. **Bigger chunks**: `--max-num-batched-tokens 2048` (or 1024): ~1.3-1.8k -> ~3k t/s in the 16 GB
+   emulation, decode unchanged; costs ~0.7 GB. See the [addendum](#addendum-faster-prefill-config-only)
+   for how to pay for it.
+2. **Staging** (`PAPE_EXPERT_CACHE_STAGE=1`): with 2048-token chunks it only sped up the *first* long
+   prompt after boot (steady prefill ~3k t/s either way) and cost 0.3-0.6 GiB: not worth it on 16 GB.
+   It helps more on cards with memory to spare (3x on our 32 GB card, big chunks).
 3. **Bigger bank**: cached experts skip PCIe during prefill too.
 4. **Faster PCIe**: Gen5 x16 roughly doubles staging copies and misses.
 5. **Prefix caching** (on by default): repeated system prompts and conversation history are
@@ -200,9 +204,9 @@ The sliders, roughly in order of impact. "Slots" = bank slots per layer (32 slot
 | **n-gram table** (`--engram-config`) | on disk | in RAM (drop the flag) | +10-16% decode | ~32 GB more system RAM |
 | **context** (`--max-model-len`, `--kv-cache-memory`) | 64k | 128k / 262k | longer conversations | 0.45 / 1.25 GiB -> ~7 / ~19 fewer slots (1 GiB of KV ~ 150k tokens) |
 | **concurrency** (`--max-num-seqs`, capture sizes) | 2 | 4 (sizes `[1,2,3,4,6,8]`) | more requests at once (decode scales with batching) | ~0.3-0.5 GiB more activations/graphs; misses grow with the union of experts per step |
-| **prefill staging** (`PAPE_EXPERT_CACHE_STAGE`) | off | on | ~3x faster long-prompt prefill | 0.84 GiB -> ~13 fewer slots |
-| **chunk size** (`--max-num-batched-tokens`) | 512 | 1024-2048 | faster prefill | more activation memory (2048 adds a fixed 512 MiB scratch) |
-| **bank vs kernel tactic** (`SLOTS`) | 96 rows reserved (352 kernel rows) | 32 (288 rows) | FlashInfer keeps its fast host-read tactic (issue #1) | a much smaller bank; only worth it until #1 is fixed, if misses dominate |
+| **chunk size** (`--max-num-batched-tokens`) | 512 | 2048 | prefill ~1.3-1.8k -> ~3k t/s (emulation) | ~0.7 GB GPU memory (~10 slots, or pay with vision off) |
+| **vision** (`--language-model-only`) | on | off | ~850 MiB: ~12 slots or ~64k more context (estimate) | no image input |
+| **prefill staging** (`PAPE_EXPERT_CACHE_STAGE`) | off | on | faster *first* long prompt after boot; little at 2048-token chunks | 0.3-0.84 GiB -> 5-13 fewer slots |
 | **promotion budget** (`PAPE_EXPERT_CACHE_BUDGET`) | 2 | 1 | fewer PCIe copies | ~1 point of hit rate |
 | **PCIe slot** | — | a CPU-attached Gen5 x16 slot | ~2x faster misses | — |
 
@@ -236,8 +240,10 @@ you are far below these, something is wrong: see the checks after the table.
 
 **If single-stream speed is well below ~80 t/s:**
 
-1. Status says `"profile": "cache"` and `bank_slots` 72? If `bank_slots` is 0, no request has run
-   yet (the bank is backed on the first one).
+1. Status says `"profile": "cache"` and `bank_slots` 72? If `bank_slots` is 0, either no request has
+   run yet (the bank is backed on the first one), or the bank **didn't fit** after a config change
+   (bigger chunks, longer context) and the cache is running empty: lower `PAPE_EXPERT_CACHE_ACTIVE`
+   until it shows up, or call `set_bank_slots` / `fit_bank` live.
 2. `engine.hit_rate` above ~75% after a few minutes of normal use? A low rate means the bank is too
    small for the load, or the traffic is unusually varied.
 3. PCIe link: `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current --format=csv`
@@ -255,6 +261,37 @@ behaviour before it existed. Nothing is persisted, so it's fully reversible.
 
 **If it fails to start:** out of memory at boot -> lower `PAPE_EXPERT_CACHE_ACTIVE` (64, 56) and
 make sure nothing else uses the GPU; `memlock` errors -> `--ulimit memlock=-1`.
+
+## Addendum: faster prefill (config only)
+
+Measured on 2026-12-06 in the 16 GB emulation. **Not yet validated against a true 16 GB budget**:
+that day the emulation had ~0.9 GB more headroom than a real card, so check `bank_slots` (below).
+
+**Raise the prefill chunk size.** Each engine step reads every layer's uncached experts over PCIe
+once, however many tokens it processes, so fewer, bigger steps share those reads:
+
+| `--max-num-batched-tokens` | prefill (1st / 2nd long prompt) | single stream | extra GPU memory |
+|---|---|---|---|
+| 512 (suggested config) | ~1,300 / ~1,800 t/s (his card: ~1,200) | ~100 t/s | — |
+| **2048** | **~1,900 / ~3,100 t/s** | ~95-106 t/s | **~0.7 GB** |
+
+A real 5070 Ti doesn't have a spare 0.7 GB with 72 slots, so pay for it one of two ways:
+
+| if you... | change | expected |
+|---|---|---|
+| **don't send images** (recommended) | `--max-num-batched-tokens 2048` + `--language-model-only` | vision's ~850 MiB pays for the bigger chunks: likely all 72 slots kept, ~3k t/s prefill |
+| need images | `--max-num-batched-tokens 1024` + `PAPE_EXPERT_CACHE_ACTIVE=64` | about half the memory cost; a few slots fewer; prefill between the two rows above |
+
+Both rows are estimates until measured on a true 16 GB budget, and that `--language-model-only`
+skips Qwen4's vision weights is not yet confirmed. To check on your card after the change:
+
+1. send a few requests, then `expert_offload_status`: **`bank_slots` must be 72** (or 64). If it is 0,
+   the bank didn't fit: lower `PAPE_EXPERT_CACHE_ACTIVE` by 8 and retry;
+2. `nvidia-smi` under load: some headroom left (~0.3 GB+);
+3. time a long prompt (~10k+ tokens): ~2.5-3k t/s on the second one.
+
+Prefill staging (`PAPE_EXPERT_CACHE_STAGE=1`) is **not** recommended here: with 2048-token chunks it
+only sped up the first long prompt after boot and cost 0.3-0.6 GiB (issue #17).
 
 ## Without the extension
 
