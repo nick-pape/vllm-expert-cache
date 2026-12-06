@@ -64,7 +64,9 @@ def memcpy(dst: int, src: int, size: int, stream: int = 0) -> None:
 
 def memcpy_batch(dsts: list[int], srcs: list[int], sizes: list[int], stream: int) -> None:
     """Many pointer-to-pointer copies in one driver call (cuMemcpyBatchAsync, CUDA >= 12.8),
-    executed in stream order as a whole."""
+    executed in stream order as a whole. Not on the legacy default stream (0): the driver
+    rejects it with CUDA_ERROR_INVALID_VALUE."""
+    assert stream, "cuMemcpyBatchAsync needs a non-default stream"
     if not dsts:
         return
     cu = _cu()
@@ -1039,8 +1041,17 @@ class Engine:
                     ec.where[(l, e)] = dst
                 moved += 1
             self.free[l] = [s for s in range(n_new) if int(self.owner[l, s]) < 0]
-        if dsts:                                   # bank -> bank, before the map upload (same stream)
-            memcpy_batch(dsts, srcs, sizes, torch.cuda.current_stream().cuda_stream)
+        if dsts:
+            # Bank -> bank, ordered before the map upload. cuMemcpyBatchAsync refuses the legacy
+            # default stream (vLLM's current stream here), so it runs on the side stream between
+            # two events.
+            before = torch.cuda.Event()
+            before.record()
+            self.side.wait_event(before)
+            memcpy_batch(dsts, srcs, sizes, self.side.cuda_stream)
+            after = torch.cuda.Event()
+            after.record(self.side)
+            torch.cuda.current_stream().wait_event(after)
         self.pol.slots = n_new
         self._upload_map()
         torch.cuda.synchronize()
