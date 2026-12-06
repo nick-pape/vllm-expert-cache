@@ -52,7 +52,7 @@ def belady_hits(seq, slots):
     return hits, uses
 
 
-def run(trace, slots_list, budget, prefill_tok):
+def run(trace, slots_list, budget, prefill_tok, lag=1, only=None):
     steps = trace["steps"]
     L = trace["layers"]
     decode = [s for s in steps if s[0] <= prefill_tok]
@@ -76,21 +76,32 @@ def run(trace, slots_list, budget, prefill_tok):
         ("lfu-decay-h1024", lambda n, l: LFUDecay(n, 1024)),
         ("static-oracle", lambda n, l: Static(n, totals[l])),
     ]
+    if only:
+        makers = [m for m in makers if m[0] in only]
+    print(f"lag {lag}: a promotion decided after step t is first usable at step t+{lag} (evictions immediate)")
     for name, mk in makers:
         row = f"{name:<22}"
         for n in slots_list:
             pols = [mk(n, l) for l in range(L)]
+            hist = [[] for _ in range(L)]          # resident sets after earlier steps (for lag > 1)
             hits = uses = misses_dec = promos = 0
             for t, (ntok, used, cnt) in enumerate(steps):
                 is_dec = ntok <= prefill_tok
                 for l in range(L):
                     u = [int(e) for e in used[l]]
-                    h = sum(1 for e in u if e in pols[l].res)
+                    vis = pols[l].res
+                    if lag > 1:
+                        old = hist[l][-(lag - 1)] if len(hist[l]) >= lag - 1 else set()
+                        vis = vis & old            # promoted too recently = not yet usable
+                    h = sum(1 for e in u if e in vis)
                     if is_dec:
                         hits += h
                         uses += len(u)
                         misses_dec += len(u) - h
                     promos += pols[l].step(u, cnt[l], t, learn=is_dec, budget=budget)
+                    if lag > 1:
+                        hist[l].append(set(pols[l].res))
+                        del hist[l][:-lag]
             row += f"{100 * hits / max(uses, 1):>9.1f}{misses_dec / max(len(decode), 1):>9.1f}{promos / max(len(steps), 1):>8.1f}"
         print(row, flush=True)
     row = f"{'belady (upper bound)':<22}"
@@ -111,5 +122,8 @@ if __name__ == "__main__":
     ap.add_argument("--slots", default="32,64,96")
     ap.add_argument("--budget", type=int, default=64, help="promotions per layer per step")
     ap.add_argument("--prefill-tok", type=int, default=64)
+    ap.add_argument("--lag", type=int, default=1, help="steps until a promotion is usable (live engine: ~3-4)")
+    ap.add_argument("--policies", default="", help="comma list, e.g. classlru-h64,lru (default: all)")
     a = ap.parse_args()
-    run(pickle.load(open(a.trace, "rb")), [int(x) for x in a.slots.split(",")], a.budget, a.prefill_tok)
+    run(pickle.load(open(a.trace, "rb")), [int(x) for x in a.slots.split(",")], a.budget, a.prefill_tok, a.lag,
+        [x for x in a.policies.split(",") if x])
