@@ -1049,12 +1049,12 @@ class Engine:
                 ev_u = self.unsafe.pop((l, slot), None)
                 if ev_u is not None and not ev_u.query():
                     wait_for = ev_u                # events are in order: the latest covers all
-            if self.always_wait and freed:
-                wait_for = evt
                 self.owner[l, slot] = e
                 self.slot_of[l][e] = slot
                 ec.slot_owner[l][slot] = e
                 moves.append((l, e, slot))
+            if self.always_wait and freed:         # tests: the pre-#2 ordering
+                wait_for = evt
             if moves:
                 dsts, srcs, sizes = [], [], []
                 for l, e, slot in moves:
