@@ -1116,6 +1116,7 @@ class Engine:
         self.free: list[list[int]] = [[s for s in range(ec.active) if ec.slot_owner[l][s] is None] for l in range(L)]
         self.reserved: list[tuple] = []            # (event, [(l, slot)]) reusable once event done
         self.inflight: list[tuple] = []            # (event, [(l, e, slot)]) to publish once done
+        self.last_copy: dict = {}                  # (l, slot) -> event of the newest copy into it
         self.phys_host = ec.phys_all.cpu()
         # copy geometry per layer: [(own base va, bank base va, row bytes)] for every per-expert tensor
         self.geo = []
@@ -1180,8 +1181,13 @@ class Engine:
         changed = False
         pool = ec.pool if (ec.pool is not None and ec.pool.active) else None
         while self.inflight and self.inflight[0][0].query():          # publish finished copies
-            _, moves = self.inflight.pop(0)
+            done, moves = self.inflight.pop(0)
             for l, e, slot in moves:
+                # the owner alone is not enough. e -> slot, evicted, f -> slot, evicted, e -> slot
+                # again: the first copy's event must not publish while f's copy may still land there.
+                if self.last_copy.get((l, slot)) is not done:
+                    continue
+                del self.last_copy[(l, slot)]
                 if int(self.owner[l, slot]) == e:
                     self.phys_host[l, e, 0] = N_EXPERTS + slot
                     ec.where[(l, e)] = slot
@@ -1227,6 +1233,8 @@ class Engine:
                         evict_all += ev_.nonzero().tolist()
             self.prev = cur
         t3 = time.perf_counter(); self.ph["policy"] += tp; self.ph["fold"] += t3 - t2 - tp
+        if evict_all or promote_all:
+            evict_all, promote_all = self._net(evict_all, promote_all)
         if evict_all or promote_all:
             freed = []
             need_copy = []
@@ -1292,6 +1300,24 @@ class Engine:
         self.stats["steps"] += 1
         self.stats["ms"] += (time.perf_counter() - t0) * 1000
 
+    def _net(self, evict_all, promote_all):
+        """Net moves of a tick. Several counted steps can land in one tick, and evictions run before
+        promotions, so an expert that one step promotes and a later one evicts must not get a slot.
+        Compare the policy's final state with what each touched expert holds or is queued for."""
+        touched = list(dict.fromkeys(map(tuple, evict_all + promote_all)))
+        if not touched:
+            return [], []
+        ls, es = zip(*touched)
+        ev, pr = [], []
+        for (l, e), want in zip(touched, self.pol.res[list(ls), list(es)].tolist()):
+            leaving = (l, e) in self.leaving_set and (l, e) not in self.revive     # pool: copy-out in flight
+            has = e in self.waiting[l] or (self.slot_of[l][e] >= 0 and not leaving)
+            if has and not want:
+                ev.append((l, e))
+            elif want and not has:
+                pr.append((l, e))
+        return ev, pr
+
     def _copy_in(self, moves, pool) -> None:
         """Promotion copies host row -> bank slot on the side stream; published once done."""
         dsts, srcs, sizes = [], [], []
@@ -1305,6 +1331,8 @@ class Engine:
         done = torch.cuda.Event()
         done.record(self.side)
         self.inflight.append((done, moves))
+        for l, _e, slot in moves:
+            self.last_copy[(l, slot)] = done
         self.stats["promoted"] += len(moves)
 
     def _leaving_in(self, l: int) -> int:
@@ -1363,6 +1391,7 @@ class Engine:
                     self.phys_host[l, e, 0] = N_EXPERTS + slot
                     ec.where[(l, e)] = slot
         self.inflight = []
+        self.last_copy.clear()
         pool = ec.pool
         if pool is not None and pool.active and self.leaving:
             self._finish_leaving(pool)
@@ -1373,6 +1402,7 @@ class Engine:
                         self.phys_host[l, e, 0] = N_EXPERTS + slot
                         ec.where[(l, e)] = slot
             self.inflight = []
+            self.last_copy.clear()
         for l in range(self.L):
             for e in self.waiting[l]:
                 if self.slot_of[l][e] < 0:
